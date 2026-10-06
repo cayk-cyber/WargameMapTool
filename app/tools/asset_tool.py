@@ -47,6 +47,7 @@ class AssetTool(Tool):
         self._project = project
         self._command_stack = command_stack
         self.snap_to_hex: bool = True
+        self.draw_over_grid: bool = False
         self.mode: str = "place"  # "place", "select", or "erase"
         self.placement_radius: int = 0
         self.placement_scale: float = 1.0
@@ -130,6 +131,7 @@ class AssetTool(Tool):
     def reset_to_defaults(self) -> None:
         """Reset all user-facing settings to constructor defaults."""
         self.snap_to_hex = True
+        self.draw_over_grid = False
         self.mode = "place"
         self.placement_radius = 0
         self.placement_scale = 1.0
@@ -501,6 +503,7 @@ class AssetTool(Tool):
                             x=hx, y=hy,
                             scale=scale, rotation=rotation,
                             snap_to_hex=True,
+                            draw_over_grid=self.draw_over_grid,
                         )
                         cmd = PlaceAssetCommand(layer, asset)
                         cmd.execute()
@@ -534,6 +537,7 @@ class AssetTool(Tool):
                         x=x, y=y,
                         scale=scale, rotation=rotation,
                         snap_to_hex=self.snap_to_hex,
+                        draw_over_grid=self.draw_over_grid,
                     )
                     cmd = PlaceAssetCommand(layer, asset)
                     self._command_stack.execute(cmd)

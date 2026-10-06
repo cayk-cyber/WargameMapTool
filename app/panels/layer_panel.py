@@ -33,6 +33,7 @@ from app.layers.freeform_path_layer import FreeformPathLayer
 from app.layers.hexside_layer import HexsideLayer
 from app.layers.layer_stack import LayerStack
 from app.layers.path_layer import PathLayer
+from app.layers.shape_layer import ShapeLayer
 from app.layers.sketch_layer import SketchLayer
 from app.layers.text_layer import TextLayer
 
@@ -59,6 +60,8 @@ def _layer_type_label(layer: Layer) -> str:
         return "Path (Freeform)"
     if isinstance(layer, SketchLayer):
         return "Sketch"
+    if isinstance(layer, ShapeLayer):
+        return "Shape"
     return "Layer"
 
 
@@ -87,7 +90,7 @@ class LayerPanel(QDockWidget):
         layout.addWidget(self._list_widget)
 
         # Available layer types
-        self._layer_types = ["Asset", "Border", "Draw", "Fill", "Hexside", "Image", "Path (Center)", "Path (Freeform)", "Sketch", "Text"]
+        self._layer_types = ["Asset", "Border", "Draw", "Fill", "Hexside", "Image", "Path (Center)", "Path (Freeform)", "Shape", "Sketch", "Text"]
 
         # Buttons
         btn_layout = QHBoxLayout()

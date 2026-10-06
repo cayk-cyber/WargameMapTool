@@ -25,6 +25,17 @@ class BackgroundImageLayer(Layer):
         # Set by project_io before serialize() so we can save the edit PNG there
         self.project_dir: str | None = None
 
+        # Hex-grid anchor (set by "Define Hexgrid" in the Background tool).
+        # `hex_anchor_px` is the image-pixel that was identified as a hex
+        # center; combined with `scale` and `offset` it maps to a world-space
+        # hex center.  Used by "Snap image hex to map" to preserve alignment
+        # during dragging.
+        self.hex_anchor_px: tuple[float, float] | None = None
+        # Detected hex orientation of the image content ("flat" or "pointy").
+        # Used to warn the user when the image orientation differs from the
+        # map's grid orientation.
+        self.hex_anchor_orientation: str | None = None
+
     # ------------------------------------------------------------------
     # Image access
     # ------------------------------------------------------------------
@@ -130,6 +141,11 @@ class BackgroundImageLayer(Layer):
         data["offset_y"] = self.offset_y
         data["scale"] = self.scale
         data["clip_to_grid"] = self.clip_to_grid
+        if self.hex_anchor_px is not None:
+            data["hex_anchor_x"] = float(self.hex_anchor_px[0])
+            data["hex_anchor_y"] = float(self.hex_anchor_px[1])
+        if self.hex_anchor_orientation:
+            data["hex_anchor_orientation"] = self.hex_anchor_orientation
 
         # Save edited image if present — must never silently lose pixel data
         if self._has_edits and self._qimage and not self._qimage.isNull():
@@ -155,6 +171,11 @@ class BackgroundImageLayer(Layer):
         layer.offset_y = data.get("offset_y", 0.0)
         layer.scale = data.get("scale", 1.0)
         layer.clip_to_grid = data.get("clip_to_grid", False)
+        if "hex_anchor_x" in data and "hex_anchor_y" in data:
+            layer.hex_anchor_px = (
+                float(data["hex_anchor_x"]), float(data["hex_anchor_y"]),
+            )
+        layer.hex_anchor_orientation = data.get("hex_anchor_orientation") or None
 
         # Load edited image first (takes priority), then original
         edited_path = data.get("edited_image_path", "")

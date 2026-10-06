@@ -1,0 +1,24 @@
+# Local asset folders (not for repo)
+FACTORYASSETS/
+USERASSETS/
+TEXTURES/
+
+# Build output
+build/
+dist/
+*.spec
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Claude memory
+.claude/
+
+# Local files
+Todo Map Tool.txt
+performance_optimization.md
+hotkeys.md
+PROJECT.md

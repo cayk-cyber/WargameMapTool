@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QApplication
 
 from app.hex.hex_grid_config import MM_TO_PX, HexGridConfig
 from app.layers.base_layer import Layer
+from app.layers.asset_layer import AssetLayer
 from app.layers.fill_layer import FillLayer
 from app.layers.hexside_layer import HexsideLayer
 from app.layers.sketch_layer import SketchLayer
@@ -23,6 +24,35 @@ from app.panels.export_dialog import ExportSettings
 def _get_export_bounds(config: HexGridConfig) -> QRectF:
     """Get map bounds considering half_hexes or border margin."""
     return config.get_effective_bounds()
+
+
+def _get_extended_bounds(project: Project, config: HexGridConfig) -> QRectF:
+    """Return the union of map bounds and unclipped Image-layer bounds.
+
+    Used when ExportSettings.include_image_overhang is True.  Image layers
+    with clip_to_grid=False that extend beyond the hex grid contribute their
+    full pixel footprint (in world coords) to the exported canvas.
+    """
+    from app.layers.background_layer import BackgroundImageLayer
+
+    result = QRectF(_get_export_bounds(config))
+    for layer in project.layer_stack:
+        if not layer.visible:
+            continue
+        if not isinstance(layer, BackgroundImageLayer):
+            continue
+        if layer.clip_to_grid:
+            continue
+        img = layer.get_qimage()
+        if img is None or img.isNull():
+            continue
+        w = img.width() * float(layer.scale)
+        h = img.height() * float(layer.scale)
+        layer_rect = QRectF(
+            float(layer.offset_x), float(layer.offset_y), w, h,
+        )
+        result = result.united(layer_rect)
+    return result
 
 
 def _make_export_config(config: HexGridConfig, settings: ExportSettings) -> HexGridConfig:
@@ -122,16 +152,20 @@ def _paint_map_impl(
                         fill_textures[(h.q, h.r)] = tex
             target.set_fill_context(fill_colors, fill_textures)
 
-        # Paint the layer (handle over-grid split for Sketch/Text)
-        if isinstance(target, (SketchLayer, TextLayer)) and target.has_over_grid_objects:
+        # Paint the layer (handle over-grid split for Sketch / Text / Asset)
+        if isinstance(target, (SketchLayer, TextLayer, AssetLayer)) and target.has_over_grid_objects:
             painter.save()
             painter.setOpacity(target.opacity)
+            if target.clip_to_grid:
+                painter.setClipPath(grid_clip)
             target.paint_filtered(painter, bounds, layout, over_grid=False)
             painter.restore()
             if config.show_grid:
                 project.grid_renderer.paint(painter, bounds, layout, config, {})
             painter.save()
             painter.setOpacity(target.opacity)
+            if target.clip_to_grid:
+                painter.setClipPath(grid_clip)
             target.paint_filtered(painter, bounds, layout, over_grid=True)
             painter.restore()
         else:
@@ -163,15 +197,17 @@ def _paint_map_impl(
         if isinstance(layer, HexsideLayer):
             layer.set_fill_context(fill_colors, fill_textures)
 
-    # 3. Layers bottom-to-top (split sketch/text layers with over-grid objects)
-    over_grid_layers: list[SketchLayer | TextLayer] = []
+    # 3. Layers bottom-to-top (split sketch/text/asset layers with over-grid objects)
+    over_grid_layers: list = []
     for layer in project.layer_stack:
         if not layer.visible:
             continue
-        if isinstance(layer, (SketchLayer, TextLayer)) and layer.has_over_grid_objects:
+        if isinstance(layer, (SketchLayer, TextLayer, AssetLayer)) and layer.has_over_grid_objects:
             over_grid_layers.append(layer)
             painter.save()
             painter.setOpacity(layer.opacity)
+            if layer.clip_to_grid:
+                painter.setClipPath(grid_clip)
             layer.paint_filtered(painter, bounds, layout, over_grid=False)
             painter.restore()
             continue
@@ -227,6 +263,8 @@ def _paint_map_impl(
     for layer in over_grid_layers:
         painter.save()
         painter.setOpacity(layer.opacity)
+        if layer.clip_to_grid:
+            painter.setClipPath(grid_clip)
         layer.paint_filtered(painter, bounds, layout, over_grid=True)
         painter.restore()
 
@@ -234,7 +272,10 @@ def _paint_map_impl(
 def export_png(project: Project, file_path: str, settings: ExportSettings) -> bool:
     """Export map as PNG image."""
     export_config = _make_export_config(project.grid_config, settings)
-    bounds = _get_export_bounds(export_config)
+    if settings.include_image_overhang:
+        bounds = _get_extended_bounds(project, export_config)
+    else:
+        bounds = _get_export_bounds(export_config)
     if bounds.isEmpty():
         return False
 
@@ -264,7 +305,10 @@ def export_pdf(project: Project, file_path: str, settings: ExportSettings) -> bo
     from PySide6.QtGui import QPdfWriter
 
     export_config = _make_export_config(project.grid_config, settings)
-    bounds = _get_export_bounds(export_config)
+    if settings.include_image_overhang:
+        bounds = _get_extended_bounds(project, export_config)
+    else:
+        bounds = _get_export_bounds(export_config)
     if bounds.isEmpty():
         return False
 

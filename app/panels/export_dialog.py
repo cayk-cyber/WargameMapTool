@@ -33,6 +33,10 @@ class ExportSettings:
     show_coordinates: bool
     show_megahexes: bool = True
     single_layer_id: str | None = None  # None = all layers
+    # Include image layers extending beyond the map's hex bounds.  When True,
+    # the export canvas grows to fit the bounding box of all visible Image
+    # layers that are not clipped to the grid.
+    include_image_overhang: bool = False
 
 
 # DPI presets available in the dropdown
@@ -100,6 +104,16 @@ class ExportDialog(QDialog):
         self._megahexes_cb.setChecked(config.megahex_enabled)
         self._megahexes_cb.setEnabled(config.megahex_enabled)
         content_layout.addWidget(self._megahexes_cb)
+
+        self._overhang_cb = QCheckBox("Include image extending beyond map")
+        self._overhang_cb.setChecked(False)
+        self._overhang_cb.setToolTip(
+            "When enabled, the exported image is enlarged to also include "
+            "parts of unclipped Image layers that extend outside the hex "
+            "grid boundary. Area outside the map is filled with the canvas "
+            "background color."
+        )
+        content_layout.addWidget(self._overhang_cb)
 
         layout.addWidget(self._content_group)
 
@@ -237,6 +251,7 @@ class ExportDialog(QDialog):
             show_coordinates=self._coords_cb.isChecked(),
             show_megahexes=self._megahexes_cb.isChecked(),
             single_layer_id=single_layer_id,
+            include_image_overhang=self._overhang_cb.isChecked(),
         )
 
     def get_default_basename(self) -> str:

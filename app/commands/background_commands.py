@@ -34,6 +34,62 @@ class EditImageCommand(Command):
         return self._desc
 
 
+class SetImageTransformCommand(Command):
+    """Set scale + offset (and optionally hex-grid anchor) of a background
+    image layer in one undoable step.
+
+    Used by the 'Define Hexgrid' feature to fit an existing map image to the
+    app's hex grid size and align it to a hex center, and to remember the
+    anchor pixel + orientation so the 'Snap image hex to map' checkbox can
+    keep the alignment during drags.
+    """
+
+    def __init__(
+        self,
+        layer: BackgroundImageLayer,
+        new_scale: float,
+        new_offset_x: float,
+        new_offset_y: float,
+        new_anchor_px: tuple[float, float] | None = None,
+        new_anchor_orientation: str | None = None,
+        description: str = "Fit Image to Hexgrid",
+    ):
+        self._layer = layer
+        self._new_scale = float(new_scale)
+        self._new_ox = float(new_offset_x)
+        self._new_oy = float(new_offset_y)
+        self._new_anchor = new_anchor_px
+        self._new_orient = new_anchor_orientation
+        self._old_scale = float(layer.scale)
+        self._old_ox = float(layer.offset_x)
+        self._old_oy = float(layer.offset_y)
+        self._old_anchor = layer.hex_anchor_px
+        self._old_orient = layer.hex_anchor_orientation
+        self._desc = description
+
+    def execute(self) -> None:
+        self._layer.scale = self._new_scale
+        self._layer.offset_x = self._new_ox
+        self._layer.offset_y = self._new_oy
+        if self._new_anchor is not None:
+            self._layer.hex_anchor_px = self._new_anchor
+        if self._new_orient is not None:
+            self._layer.hex_anchor_orientation = self._new_orient
+        self._layer.mark_dirty()
+
+    def undo(self) -> None:
+        self._layer.scale = self._old_scale
+        self._layer.offset_x = self._old_ox
+        self._layer.offset_y = self._old_oy
+        self._layer.hex_anchor_px = self._old_anchor
+        self._layer.hex_anchor_orientation = self._old_orient
+        self._layer.mark_dirty()
+
+    @property
+    def description(self) -> str:
+        return self._desc
+
+
 class ApplyToNewLayerCommand(Command):
     """Create a new image layer from an edited image, positioned like the source."""
 

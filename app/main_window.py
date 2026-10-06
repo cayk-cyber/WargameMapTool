@@ -38,6 +38,7 @@ from app.layers.fill_layer import FillLayer, set_fill_quality_mode
 from app.layers.freeform_path_layer import FreeformPathLayer
 from app.layers.hexside_layer import HexsideLayer
 from app.layers.path_layer import PathLayer
+from app.layers.shape_layer import ShapeLayer
 from app.layers.sketch_layer import SketchLayer
 from app.layers.text_layer import TextLayer
 from app.models.project import Project
@@ -52,6 +53,7 @@ from app.tools.fill_tool import FillTool
 from app.tools.freeform_path_tool import FreeformPathTool
 from app.tools.hexside_tool import HexsideTool
 from app.tools.path_tool import PathTool
+from app.tools.shape_tool import ShapeTool
 from app.tools.sketch_tool import SketchTool
 from app.tools.text_tool import TextTool
 from app.tools.tool_manager import ToolManager
@@ -77,6 +79,7 @@ class MainWindow(QMainWindow):
         self._tool_manager = ToolManager()
         self._global_lighting_dlg = None
         self._random_map_dlg = None
+        self._terrain_overview_dlg = None
 
         # Autosave timer
         self._autosave_timer = QTimer(self)
@@ -98,6 +101,7 @@ class MainWindow(QMainWindow):
         self._path_tool = PathTool(self._project, self._command_stack)
         self._freeform_path_tool = FreeformPathTool(self._project, self._command_stack)
         self._sketch_tool = SketchTool(self._project, self._command_stack)
+        self._shape_tool = ShapeTool(self._project, self._command_stack)
 
         self._tool_manager.register_tool(self._bg_tool)
         self._tool_manager.register_tool(self._fill_tool)
@@ -109,6 +113,7 @@ class MainWindow(QMainWindow):
         self._tool_manager.register_tool(self._path_tool)
         self._tool_manager.register_tool(self._freeform_path_tool)
         self._tool_manager.register_tool(self._sketch_tool)
+        self._tool_manager.register_tool(self._shape_tool)
 
         # Panels
         self._layer_panel = LayerPanel(self._project.layer_stack, self)
@@ -168,6 +173,7 @@ class MainWindow(QMainWindow):
         self._project.layer_stack.add_layer(DrawLayer("Draw"))
         self._project.layer_stack.add_layer(TextLayer("Text"))
         self._project.layer_stack.add_layer(SketchLayer("Sketches"))
+        self._project.layer_stack.add_layer(ShapeLayer("Shapes"))
         self._project.layer_stack.add_layer(AssetLayer("Assets"))
         self._suppress_new_layer_reset = False
 
@@ -261,6 +267,14 @@ class MainWindow(QMainWindow):
         edit_menu.addAction(palettes_action)
 
         edit_menu.addSeparator()
+
+        terrain_overview_action = QAction("Create &Terrain Overview...", self)
+        terrain_overview_action.setToolTip(
+            "Pick hexes on the map to build a labeled overview sheet "
+            "(exports as PNG or PDF)"
+        )
+        terrain_overview_action.triggered.connect(self._on_create_terrain_overview)
+        edit_menu.addAction(terrain_overview_action)
 
         self._random_map_action = QAction("Create Random &Map...", self)
         self._random_map_action.setToolTip(
@@ -515,6 +529,12 @@ class MainWindow(QMainWindow):
             except RuntimeError:
                 pass  # C++ object already deleted by WA_DeleteOnClose
             self._random_map_dlg = None
+        if self._terrain_overview_dlg is not None:
+            try:
+                self._terrain_overview_dlg.close()
+            except RuntimeError:
+                pass
+            self._terrain_overview_dlg = None
         self._project = Project()
         if config is not None:
             self._project.grid_config = config
@@ -545,6 +565,7 @@ class MainWindow(QMainWindow):
         self._path_tool._project = self._project
         self._freeform_path_tool._project = self._project
         self._sketch_tool._project = self._project
+        self._shape_tool._project = self._project
         self._command_stack.clear()
 
         # Create initial layers for new map
@@ -619,6 +640,7 @@ class MainWindow(QMainWindow):
             self._path_tool._project = project
             self._freeform_path_tool._project = project
             self._sketch_tool._project = project
+            self._shape_tool._project = project
             self._command_stack.clear()
             self._layer_panel._refresh_list()
             self._layer_panel.update_minimap_project(project)
@@ -1021,6 +1043,27 @@ class MainWindow(QMainWindow):
     def _on_random_map_dlg_destroyed(self) -> None:
         self._random_map_dlg = None
 
+    def _on_create_terrain_overview(self) -> None:
+        from app.panels.terrain_overview_dialog import TerrainOverviewDialog
+        if self._terrain_overview_dlg is not None:
+            try:
+                if self._terrain_overview_dlg.isVisible():
+                    self._terrain_overview_dlg.raise_()
+                    self._terrain_overview_dlg.activateWindow()
+                    return
+            except RuntimeError:
+                self._terrain_overview_dlg = None
+        self._terrain_overview_dlg = TerrainOverviewDialog(
+            self._project, self._canvas, self,
+        )
+        self._terrain_overview_dlg.destroyed.connect(
+            self._on_terrain_overview_dlg_destroyed
+        )
+        self._terrain_overview_dlg.show()
+
+    def _on_terrain_overview_dlg_destroyed(self) -> None:
+        self._terrain_overview_dlg = None
+
     def _update_random_map_action(self) -> None:
         """Enable 'Create Random Map' only when exactly 1 FillLayer and no other layers."""
         stack = self._project.layer_stack
@@ -1113,7 +1156,7 @@ class MainWindow(QMainWindow):
         self._sharp_lines = sharp
         Layer._sharp_lines = sharp
         for layer in self._project.layer_stack:
-            if isinstance(layer, (HexsideLayer, PathLayer, FreeformPathLayer, BorderLayer)):
+            if isinstance(layer, (HexsideLayer, PathLayer, FreeformPathLayer, BorderLayer, ShapeLayer)):
                 layer.mark_dirty()
         self._canvas.clear_screen_layer_caches()
         self._canvas.update()
@@ -1229,6 +1272,9 @@ class MainWindow(QMainWindow):
         elif layer_type == "Sketch":
             layer = SketchLayer(layer_name)
             self._project.layer_stack.add_layer(layer, insert_idx)
+        elif layer_type == "Shape":
+            layer = ShapeLayer(layer_name)
+            self._project.layer_stack.add_layer(layer, insert_idx)
         elif layer_type == "Image":
             layer = BackgroundImageLayer(layer_name)
             self._project.layer_stack.add_layer(layer, insert_idx)
@@ -1269,6 +1315,8 @@ class MainWindow(QMainWindow):
             return self._freeform_path_tool
         if isinstance(layer, SketchLayer):
             return self._sketch_tool
+        if isinstance(layer, ShapeLayer):
+            return self._shape_tool
         if isinstance(layer, BackgroundImageLayer):
             return self._bg_tool
         return None
@@ -1297,6 +1345,8 @@ class MainWindow(QMainWindow):
             tool_name = "Path (Freeform)"
         elif isinstance(layer, SketchLayer):
             tool_name = "Sketch"
+        elif isinstance(layer, ShapeLayer):
+            tool_name = "Shape"
         else:
             tool_name = "Background"
 

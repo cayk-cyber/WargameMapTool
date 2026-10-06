@@ -15,6 +15,7 @@ from app.layers.fill_layer import FillLayer
 from app.layers.freeform_path_layer import FreeformPathLayer
 from app.layers.hexside_layer import HexsideLayer
 from app.layers.path_layer import PathLayer
+from app.layers.shape_layer import ShapeLayer
 from app.layers.sketch_layer import SketchLayer
 from app.layers.text_layer import TextLayer
 from app.models.project import Project
@@ -31,6 +32,7 @@ LAYER_TYPES = {
     "path": PathLayer,
     "freeform_path": FreeformPathLayer,
     "sketch": SketchLayer,
+    "shape": ShapeLayer,
 }
 
 # Prefix for built-in asset references (stable across PyInstaller sessions)
@@ -89,6 +91,8 @@ def save_project(project: Project, file_path: str) -> None:
         "grid": project.grid_config.serialize(),
         "layers": layer_dicts,
     }
+    if project.overview_data:
+        data["overview"] = project.overview_data
 
     # Atomic write: use a temp file then replace to avoid corrupting the
     # project file if the process is interrupted during writing.
@@ -189,6 +193,10 @@ def load_project(file_path: str) -> Project:
 
             layer = cls.deserialize(layer_data)
             project.layer_stack.add_layer(layer)
+
+        overview = data.get("overview")
+        if isinstance(overview, dict):
+            project.overview_data = overview
 
         project.file_path = file_path
         project.dirty = False

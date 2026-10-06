@@ -17,6 +17,7 @@ class AssetObject:
     scale: float = 1.0
     rotation: float = 0.0  # degrees
     snap_to_hex: bool = True
+    draw_over_grid: bool = False
     id: str = field(default_factory=lambda: str(uuid.uuid4()))
     _pixmap: QPixmap | None = field(default=None, repr=False, compare=False)
     # Bounding rect cache (self-validating key)
@@ -66,7 +67,7 @@ class AssetObject:
         return self.bounding_rect().contains(QPointF(world_x, world_y))
 
     def serialize(self) -> dict:
-        return {
+        data = {
             "id": self.id,
             "image": self.image_path,
             "x": self.x,
@@ -75,6 +76,9 @@ class AssetObject:
             "rotation": self.rotation,
             "snap_to_hex": self.snap_to_hex,
         }
+        if self.draw_over_grid:
+            data["draw_over_grid"] = True
+        return data
 
     @classmethod
     def deserialize(cls, data: dict) -> AssetObject:
@@ -86,4 +90,5 @@ class AssetObject:
             scale=data.get("scale", 1.0),
             rotation=data.get("rotation", 0.0),
             snap_to_hex=data.get("snap_to_hex", True),
+            draw_over_grid=data.get("draw_over_grid", False),
         )

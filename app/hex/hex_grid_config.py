@@ -40,7 +40,7 @@ class HexGridConfig:
     center_dot_size: float = 3.0     # Dot radius in cosmetic pixels
     center_dot_color: QColor = field(default_factory=lambda: QColor(0, 0, 0))
     coord_position: str = "top"      # "top" or "bottom"
-    coord_format: str = "numeric_dot"  # "numeric", "numeric_dot", "letter", "plain"
+    coord_format: str = "numeric_dot"  # "numeric", "numeric_dot", "letter", "letter_rep", "plain"
     show_border: bool = False
     border_color: QColor = field(default_factory=lambda: QColor(0, 0, 0))
     coord_offset_y: float = 0.0      # Y-offset for coord labels (fraction of hex_size, + = down)
@@ -331,6 +331,11 @@ class HexGridConfig:
             else:
                 letter = chr(64 + col // 26) + chr(65 + col % 26)
             return f"{letter}{row + offset}"
+        elif self.coord_format == "letter_rep":
+            # A..Z, then AA, BB, CC.. ZZ, then AAA, BBB, CCC..
+            group = col // 26
+            letter = chr(65 + (col % 26))
+            return f"{letter * (group + 1)}{row + offset}"
         else:  # "plain"
             return f"{col + offset},{row + offset}"
 

@@ -95,6 +95,17 @@ class AssetOptions:
         mode_btn_layout.addStretch()
         mode_gl.addLayout(mode_btn_layout)
 
+        # Draw over grid: per-object flag (default for new placements or toggle for selected)
+        self._over_grid_cb = QCheckBox("Draw over Grid")
+        self._over_grid_cb.setChecked(tool.draw_over_grid)
+        self._over_grid_cb.setToolTip(
+            "When enabled, the asset is drawn above the hex grid, coordinates "
+            "and center dots. Other layers stacked above the asset layer still "
+            "cover the asset."
+        )
+        self._over_grid_cb.toggled.connect(self._on_over_grid_changed)
+        mode_gl.addWidget(self._over_grid_cb)
+
         # Erase size controls (visible only in erase mode)
         self._erase_size_container = QWidget()
         erase_size_vl = QVBoxLayout(self._erase_size_container)
@@ -694,6 +705,11 @@ class AssetOptions:
         # Update placement defaults so new placements inherit selected style
         tool.placement_scale = asset.scale
         tool.placement_rotation = asset.rotation % 360
+        tool.draw_over_grid = asset.draw_over_grid
+
+        self._over_grid_cb.blockSignals(True)
+        self._over_grid_cb.setChecked(asset.draw_over_grid)
+        self._over_grid_cb.blockSignals(False)
 
         # Sync scale widgets
         self._asset_scale_slider.blockSignals(True)
@@ -712,6 +728,20 @@ class AssetOptions:
         self._asset_rot_spin.setValue(rot_val)
         self._asset_rot_spin.blockSignals(False)
         self._sync_rot_buttons(rot_val)
+
+    def _on_over_grid_changed(self, checked: bool) -> None:
+        """Update tool default and (in select mode) apply to selected asset."""
+        tool = self._asset_tool
+        if tool is None:
+            return
+        tool.draw_over_grid = checked
+        if tool.mode == "select" and tool._selected_asset is not None:
+            from app.commands.asset_commands import SetAssetOverGridCommand
+            layer = tool._get_active_asset_layer()
+            asset = tool._selected_asset
+            if layer and asset.draw_over_grid != checked:
+                cmd = SetAssetOverGridCommand(layer, asset, checked)
+                tool._command_stack.execute(cmd)
 
     def _apply_scale_to_selected(self, scale: float) -> None:
         """Apply scale to selected asset via TransformAssetCommand."""

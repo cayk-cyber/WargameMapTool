@@ -228,6 +228,10 @@ _DOCS["menu_edit"] = _page("Edit Menu", """
   <tr><td><b>Render Layer to Image…</b></td><td><code>Ctrl+Shift+R</code></td>
       <td>Renders the active layer to a PNG image and replaces it with an Image layer.
           See <a href="page:dlg_render_layer">Render Layer to Image</a>.</td></tr>
+  <tr><td><b>Create Terrain Overview…</b></td><td>—</td>
+      <td>Pick individual hexes (or two adjacent hexes as a paired slot) on the map and
+          arrange them in a labeled overview sheet. Exports as PNG or PDF.
+          See <a href="page:dlg_terrain_overview">Create Terrain Overview</a>.</td></tr>
   <tr><td><b>Create Random Map…</b></td><td>—</td>
       <td>Opens the random map generator dialog. Only available on a fresh map (single Fill layer).
           See <a href="page:dlg_random_map">Create Random Map</a>.</td></tr>
@@ -384,7 +388,7 @@ layers from top (rendered last / on top) to bottom (rendered first / behind).</p
 
 <h3>Layer Types (icons)</h3>
 <p>Each layer type has a distinct icon in the list: Image (B), Fill (F), Asset (A),
-Text (T), Hexside (H), Border (O), Path (P), Freeform Path (R), Sketch (S), Draw (D).</p>
+Text (T), Hexside (H), Border (O), Path (P), Freeform Path (R), Sketch (S), Shape (G), Draw (D).</p>
 """)
 
 _DOCS["panel_options"] = _page("Tool Options Panel", """
@@ -435,6 +439,33 @@ Ideal for scanned maps, satellite photos, or reference images.</p>
       <a href="page:dlg_edit_image">Edit Image Dialog</a> for painting,
       posterizing, colour-selecting, and creating transparent coastline overlays.
       Edits are committed to the layer only when you click <b>Apply</b>.</li>
+</ul>
+
+<h3>Tool Options – Hexgrid</h3>
+<ul>
+  <li><b>Define Hexgrid</b> — click 3 corners of a hex directly on the image.
+      The circumscribed circle of those points defines the hex center and radius
+      on the image. The image is then automatically scaled so its hex size
+      matches the app&rsquo;s grid, and translated so the clicked hex center
+      snaps to the nearest grid hex center. In addition, the app remembers
+      that image-pixel as the <b>hex anchor</b> and detects whether the image
+      uses <b>flat-top</b> or <b>pointy-top</b> hexes (from the angles of the
+      3 clicked corners). Ideal for importing an existing scanned/printed map
+      and extending it with the tool. The 3 points may be any 3 hex corners
+      (adjacent or opposite); collinear points are rejected. Press
+      <b>Escape</b> to cancel picking. Fully undoable via Ctrl+Z.
+      <p>If the detected image orientation differs from the map orientation,
+      a warning is shown — rotate the image or change <b>Map Settings</b>
+      before continuing.</p></li>
+  <li><b>Snap image hex to map</b> checkbox — when enabled, dragging the image
+      no longer moves it freely: on mouse release the image jumps so its
+      stored <b>hex anchor</b> pixel lands on the nearest map hex center.
+      Because the snap is anchor-based (not offset-based), there is <b>no
+      unwanted vertical or horizontal drift</b> — the image is only shifted
+      by less than one hex to re-align. Requires <b>Define Hexgrid</b> to
+      have been run first (the app needs to know which image pixel is a
+      hex center). A hint dialog appears if you enable the checkbox without
+      a defined anchor.</li>
 </ul>
 
 <h3>Tool Options &ndash; Merge</h3>
@@ -620,6 +651,14 @@ layer.</p>
 
 <h3>Modes</h3>
 <p>Switch with the <b>Place / Select / Erase</b> buttons at the top of the panel.</p>
+
+<h3>Draw over Grid (per asset)</h3>
+<p>The <b>Draw over Grid</b> checkbox (Mode group) makes each asset render
+<i>above</i> the hex grid, coordinates and center dots inside its footprint,
+so those grid features do not visually cross the asset. Layers stacked
+<i>above</i> the asset layer (Text, other Sketches, etc.) are still drawn
+over the asset. In Place mode this sets the default for new placements; in
+Select mode it toggles the flag on the currently selected asset (undoable).</p>
 
 <h3>Place Mode — Assets</h3>
 <ul>
@@ -1240,6 +1279,78 @@ next segment will go.</p>
 </table>
 """)
 
+_DOCS["layer_shape"] = _page("Shape Layer", """
+<p>Draws freehand <b>filled polygon shapes</b> directly on the canvas.
+Unlike the Draw Layer (pixel-based brush painting), the Shape Layer is
+<b>vector-based</b>: only the outline path is computed and the interior is
+filled by Qt's painter fill rule — fast and memory-efficient at any zoom level.</p>
+<p><b>Hotkey:</b> <code>G</code></p>
+
+<h3>Modes</h3>
+<p><b>Draw / Select</b> buttons switch between placing new shapes and
+editing existing ones.</p>
+
+<h3>Draw Mode — Mouse Gestures</h3>
+<table>
+  <tr><th>Input</th><th>Action</th></tr>
+  <tr><td>Left Drag</td><td>Draw a freehand shape. The path is automatically closed
+      and placed on mouse release.</td></tr>
+  <tr><td>Right Click</td><td>Delete the shape under the cursor.</td></tr>
+</table>
+
+<h3>Draw Mode — Keyboard</h3>
+<table>
+  <tr><th>Key</th><th>Action</th></tr>
+  <tr><td><code>Escape</code></td><td>Cancel the current stroke without placing.</td></tr>
+</table>
+
+<p>On mouse release, <b>Douglas-Peucker simplification</b> is applied automatically.
+The <b>Smoothness</b> slider controls the simplification tolerance
+(higher = smoother outline, fewer waypoints).</p>
+
+<h3>Tool Options – Smoothness</h3>
+<ul>
+  <li><b>Smoothness slider / spinbox</b> — controls the Douglas-Peucker epsilon
+      (simplification tolerance). Range 0–1.</li>
+</ul>
+
+<h3>Tool Options – Opacity</h3>
+<ul>
+  <li><b>Opacity slider / spinbox</b> — overall shape opacity (0–100 %).</li>
+</ul>
+
+<h3>Tool Options – Fill</h3>
+<ul>
+  <li><b>Paint Mode</b> — toggle between <b>Color</b> and <b>Texture</b>.</li>
+  <li><b>Color</b> button — fill color picker (Color mode).</li>
+  <li><b>Texture</b> section (Texture mode) — Game / Category / Search filter
+      with thumbnail grid, <b>Manager…</b> and <b>Expand</b> buttons,
+      <b>Zoom</b> and <b>Rotation</b> sliders.</li>
+  <li><b>Fill Opacity</b> slider / spinbox — fill-only opacity, independent of the
+      overall shape opacity (0–100 %).</li>
+</ul>
+
+<h3>Tool Options – Outline</h3>
+<ul>
+  <li><b>Enable Outline</b> checkbox — draws a stroke around the shape boundary.</li>
+  <li><b>Paint Mode</b> — toggle between <b>Color</b> and <b>Texture</b> for the outline.</li>
+  <li><b>Color</b> button — outline color picker (Color mode).</li>
+  <li><b>Texture</b> section (Texture mode) — Game / Category / Search filter
+      with thumbnail grid, <b>Manager…</b> and <b>Expand</b> buttons,
+      <b>Zoom</b> and <b>Rotation</b> sliders.</li>
+  <li><b>Width</b> slider / spinbox — outline stroke thickness (0.5–100.0).</li>
+</ul>
+
+<h3>Select Mode — Mouse Gestures</h3>
+<table>
+  <tr><th>Input</th><th>Action</th></tr>
+  <tr><td>Left Click</td><td>Select shape (bounding-box highlight appears).</td></tr>
+  <tr><td>Left Drag (selected shape)</td><td>Move the shape.</td></tr>
+  <tr><td><code>Delete</code></td><td>Remove selected shape.</td></tr>
+  <tr><td><code>Escape</code></td><td>Deselect.</td></tr>
+</table>
+""")
+
 _DOCS["layer_sketch"] = _page("Sketch Layer", """
 <p>Draws geometric shapes (rectangles, ellipses, polygons, lines, freehand) as
 administrative overlays — e.g. attack arrows, objective markers, area highlights.</p>
@@ -1485,6 +1596,16 @@ _DOCS["dlg_export"] = _page("Export Dialog", """
   <li><b>Show Grid</b> — include the hex grid lines in the export.</li>
   <li><b>Show Center Dots</b> — include center dots.</li>
   <li><b>Show Coordinates</b> — include coordinate labels.</li>
+  <li><b>Show Megahexes</b> — include the megahex overlay (only enabled when
+      the project has megahexes configured).</li>
+  <li><b>Include image extending beyond map</b> — enlarges the export canvas
+      to also cover parts of visible Image layers (with <b>Cut at Edges</b>
+      OFF) that extend outside the hex grid. Ideal for maps built by loading
+      an existing map image via <b>Define Hexgrid</b> and extending it with
+      more hexes — the exported PNG/PDF then shows the original map plus the
+      new hex area. Area outside the map is filled with the canvas background
+      colour (set via <b>View &gt; Set Background Color</b>; set it to white
+      for a clean printout).</li>
 </ul>
 
 <h3>Resolution (PNG only)</h3>
@@ -1766,6 +1887,84 @@ to control texture scale (0.1×–5.0×).</p>
 </ol>
 """)
 
+_DOCS["dlg_terrain_overview"] = _page("Create Terrain Overview", """
+<p>Opened via <b>Edit &gt; Create Terrain Overview…</b>. Builds a labeled overview
+sheet of selected hexes (e.g. a legend of terrain types found on the map).
+Exports as PNG or PDF.</p>
+
+<h3>Picking hexes</h3>
+<ol>
+  <li>Click <b>Pick Hexes on Map</b>. The dialog hides and a red <b>Stop Picking</b>
+      banner appears above the canvas.</li>
+  <li>Left-click any hex on the map to add it as a new slot.</li>
+  <li>Right-click a selected hex to remove it.</li>
+  <li>Click <b>Stop Picking</b> (or press <code>Escape</code>) to return to the dialog.
+      Picking can be resumed at any time — existing selections are preserved.</li>
+</ol>
+
+<h3>Pairing adjacent hexes</h3>
+<p>Two adjacent single-hex slots can be combined into one slot (they will render
+side-by-side as one image). In the slot list, select the first slot and click
+<b>Pair with Next</b>. Use <b>Split</b> to break a paired slot back into two.
+The pair button is only enabled when both current+next slot contain a single
+hex and are adjacent.</p>
+
+<h3>Slot editing</h3>
+<ul>
+  <li><b>Label</b> and <b>Description</b> per slot (shown below its hex in the sheet).</li>
+  <li>Drag rows in the slot list to reorder (or use <b>Move Up</b>/<b>Move Down</b>).</li>
+  <li><b>Remove</b> deletes the selected slot.</li>
+</ul>
+
+<h3>Layout options</h3>
+<ul>
+  <li><b>Columns</b> — Number of slots per row in the sheet.</li>
+  <li><b>Hex size</b> — Render scale for each hex (1.0× = original map resolution).</li>
+  <li><b>Show slot labels / descriptions / numbers</b> — Toggle text elements.</li>
+</ul>
+
+<h3>Page format</h3>
+<ul>
+  <li><b>Native</b> — Export a single image / one PDF page sized to fit the entire
+      content, with no page splitting.</li>
+  <li><b>A4 / A3 / US Letter / US Legal</b> — Export to a standard page format.
+      Content is placed at true 1:1 mm size (see below). When content exceeds
+      the usable page height, it is split at row boundaries (a slot is never
+      cut in half). Each page has a footer "Page i / N".</li>
+  <li><b>Orientation</b> — Portrait or Landscape.</li>
+  <li><b>Margin</b> — White margin around each page in millimetres.</li>
+</ul>
+
+<h3>True mm sizing</h3>
+<p>At <b>Hex size = 1.0×</b>, each rendered hex has the exact physical size
+configured in Map Settings (default: 19 mm flat-to-flat). No automatic scaling
+is applied. If the composed sheet is wider than the usable page width, the
+export shows a warning with the overflow amount — reduce <b>Hex size</b>,
+lower <b>Columns</b>, switch to <b>Landscape</b>, or pick a larger page format
+(A3 / US Legal) to make it fit.</p>
+<p>Behaviour per export type:</p>
+<ul>
+  <li><b>PDF</b> — Multi-page PDF, one page per generated page (single file).</li>
+  <li><b>PNG (Native)</b> — Single PNG file.</li>
+  <li><b>PNG (A4/Letter/…)</b> — One PNG per page, saved as
+      <code>&lt;name&gt;_page01.png</code>, <code>_page02.png</code>, ...</li>
+</ul>
+
+<h3>Saving with the project</h3>
+<p>Slots, labels, descriptions and all layout/page-format settings are stored
+inside the <code>.hexmap</code> project file (<code>overview</code> section). Save the
+project to persist your overview — reopening the map restores the entire overview
+so you can continue editing later. Marking overview edits as unsaved changes is
+automatic.</p>
+
+<h3>Rendering</h3>
+<p>Each slot is rendered as an isolated hex composite: all visible layers
+(background, terrain, hexsides, borders, paths, sketches, text, assets, etc.)
+are composited then clipped to the hex polygon so the four rectangular
+corners around the hexagon are transparent. Every cell sits on a solid white
+background so the sheet prints cleanly.</p>
+""")
+
 # ---------------------------------------------------------------------------
 # Tree structure: (category_label, [(page_key, item_label), ...])
 # ---------------------------------------------------------------------------
@@ -1795,6 +1994,7 @@ _TREE: list[tuple[str, list[tuple[str, str]]]] = [
         ("layer_border",     "Border Layer"),
         ("layer_path",       "Path Layer (Center-to-Center)"),
         ("layer_freeform",   "Freeform Path Layer"),
+        ("layer_shape",      "Shape Layer"),
         ("layer_sketch",     "Sketch Layer"),
         ("layer_draw",       "Draw Layer"),
     ]),
@@ -1807,6 +2007,7 @@ _TREE: list[tuple[str, list[tuple[str, str]]]] = [
         ("dlg_calcgrid",      "Calculate Grid"),
         ("dlg_render_layer",  "Render Layer to Image"),
         ("dlg_random_map",    "Create Random Map"),
+        ("dlg_terrain_overview", "Create Terrain Overview"),
         ("dlg_edit_image",    "Edit Image Dialog"),
     ]),
 ]

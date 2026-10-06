@@ -1348,23 +1348,22 @@ class FillOptions:
         return btn
 
     def _get_texture_thumb(self, tex: LibraryTexture) -> QPixmap | None:
-        """Get or create a cached 48x48 thumbnail for a texture."""
+        """Get or create a cached 48x48 thumbnail for a texture.
+
+        Uses the persistent on-disk thumb cache (fast decode-at-size + PNG
+        cache under %APPDATA%) so large libraries do not slow app startup.
+        """
         if tex.id in self._texture_thumb_cache:
             return self._texture_thumb_cache[tex.id]
 
         if not tex.exists():
             return None
 
-        image = QImage(tex.file_path())
-        if image.isNull():
+        from app.io.texture_thumb_cache import load_thumb
+        pixmap = load_thumb(tex.file_path(), 48)
+        if pixmap is None:
             return None
 
-        scaled = image.scaled(
-            48, 48,
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        pixmap = QPixmap.fromImage(scaled)
         self._texture_thumb_cache[tex.id] = pixmap
         return pixmap
 

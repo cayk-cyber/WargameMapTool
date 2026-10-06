@@ -103,6 +103,53 @@ class BackgroundOptions:
         self._bg_image_group = image_group
         layout.addWidget(image_group)
 
+        # ===== Hexgrid group =====
+        hexgrid_group = QGroupBox("Hexgrid")
+        hexgrid_gl = QVBoxLayout(hexgrid_group)
+        hexgrid_gl.setContentsMargins(6, 4, 6, 4)
+
+        # Define Hexgrid: click 3 corners of a hex on the image to auto-scale +
+        # align the image so its hex size matches the app's grid hex size.
+        self._define_hexgrid_btn = QPushButton("Define Hexgrid")
+        self._define_hexgrid_btn.setCheckable(True)
+        self._define_hexgrid_btn.setToolTip(
+            "Click 3 corners of a hex on the image. The image is then scaled "
+            "and positioned so its hex size matches the app's hex grid. Use "
+            "this to import an existing map image and extend it."
+        )
+        self._define_hexgrid_btn.toggled.connect(self._on_define_hexgrid_toggled)
+        hexgrid_gl.addWidget(self._define_hexgrid_btn)
+
+        self._define_hint_label = QLabel(
+            "Click 3 hex corners on the image. Press Escape to cancel."
+        )
+        self._define_hint_label.setStyleSheet(
+            "color: #d9822b; font-size: 11px; padding: 2px;"
+        )
+        self._define_hint_label.setVisible(False)
+        hexgrid_gl.addWidget(self._define_hint_label)
+
+        # Snap image hex to map: when enabled, dragging the image snaps its
+        # hex-center-aligned position to the nearest app-hex center each move.
+        self._snap_image_cb = QCheckBox("Snap image hex to map")
+        self._snap_image_cb.setToolTip(
+            "When enabled, dragging the image no longer moves it freely — "
+            "on each release the image jumps so that the hex nearest to the "
+            "drag origin aligns with the nearest map hex center. Requires "
+            "the image to be scaled to the map's hex size first (via "
+            "Define Hexgrid)."
+        )
+        self._snap_image_cb.setChecked(bool(getattr(tool, "snap_image_to_hex", False)))
+        self._snap_image_cb.toggled.connect(self._on_snap_image_toggled)
+        hexgrid_gl.addWidget(self._snap_image_cb)
+
+        self._hexgrid_group = hexgrid_group
+        layout.addWidget(hexgrid_group)
+
+        # Wire the tool callbacks (completed pick + cancel)
+        tool.on_hexgrid_defined = self._on_hexgrid_defined
+        tool.on_hexgrid_cancelled = self._on_hexgrid_cancelled
+
         # ===== Merge group =====
         merge_group = QGroupBox("Merge")
         merge_gl = QVBoxLayout(merge_group)
@@ -416,6 +463,174 @@ class BackgroundOptions:
             image,
         )
         self._bg_tool._command_stack.execute(cmd)
+
+    # ------------------------------------------------------------------
+    # Define Hexgrid
+    # ------------------------------------------------------------------
+
+    def _on_snap_image_toggled(self, checked: bool) -> None:
+        """Enable/disable snap-to-hex for image movement.
+
+        Requires the image to have been fitted via Define Hexgrid first
+        (stores a per-image hex anchor pixel).  Otherwise a hint is shown.
+        """
+        tool = self._bg_tool
+        if tool is None:
+            return
+        if checked:
+            bg_layer = tool.find_background_layer()
+            if bg_layer is None or bg_layer.hex_anchor_px is None:
+                from PySide6.QtWidgets import QMessageBox
+                QMessageBox.information(
+                    self.dock, "Snap image hex to map",
+                    "Run 'Define Hexgrid' first so the app knows which "
+                    "pixel of your image is a hex center. Only then can "
+                    "snap-to-hex align the image correctly.",
+                )
+                self._snap_image_cb.blockSignals(True)
+                self._snap_image_cb.setChecked(False)
+                self._snap_image_cb.blockSignals(False)
+                return
+        tool.snap_image_to_hex = bool(checked)
+        # Snap immediately once so the current position aligns
+        if checked:
+            tool._snap_image_offset()
+
+    def _on_define_hexgrid_toggled(self, checked: bool) -> None:
+        """Enter/exit the 3-point hex-corner picker on the canvas."""
+        tool = self._bg_tool
+        if tool is None:
+            return
+        bg_layer = tool.find_background_layer()
+        if checked and (bg_layer is None or not bg_layer.has_image()):
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.information(
+                self.dock, "Define Hexgrid",
+                "Load an image first.",
+            )
+            self._define_hexgrid_btn.blockSignals(True)
+            self._define_hexgrid_btn.setChecked(False)
+            self._define_hexgrid_btn.blockSignals(False)
+            return
+        if checked:
+            tool.start_define_hexgrid()
+            self._define_hint_label.setVisible(True)
+            # Give the canvas keyboard focus so Escape reaches the tool.
+            canvas = self.dock.window()._canvas \
+                if hasattr(self.dock.window(), "_canvas") else None
+            if canvas is not None:
+                canvas.setFocus()
+        else:
+            tool.cancel_define_hexgrid()
+            self._define_hint_label.setVisible(False)
+        # Notify canvas to redraw so overlay updates immediately
+        self.dock._tool_manager.notify_cursor_changed()
+
+    def _on_hexgrid_cancelled(self) -> None:
+        """Tool-side cancel (e.g. Escape press): un-check the button + hide hint."""
+        self._define_hint_label.setVisible(False)
+        self._define_hexgrid_btn.blockSignals(True)
+        self._define_hexgrid_btn.setChecked(False)
+        self._define_hexgrid_btn.blockSignals(False)
+        self.dock._tool_manager.notify_cursor_changed()
+
+    def _on_hexgrid_defined(self, center, radius_world: float, orientation: str) -> None:
+        """Callback from BackgroundTool after 3 corners were clicked.
+
+        Scales the image so its hex size (=`radius_world`) matches the app's
+        grid hex size, shifts the image so the clicked hex center falls on
+        the nearest app-hex center, and stores the anchor pixel + detected
+        image hex orientation for later use by "Snap image hex to map".
+        """
+        from PySide6.QtWidgets import QMessageBox
+        from app.commands.background_commands import SetImageTransformCommand
+        from app.hex.hex_math import hex_to_pixel, pixel_to_hex
+
+        tool = self._bg_tool
+        bg_layer = tool.find_background_layer()
+        if bg_layer is None or not bg_layer.has_image():
+            self._define_hexgrid_btn.setChecked(False)
+            return
+
+        if radius_world <= 1e-6:
+            QMessageBox.warning(
+                self.dock, "Define Hexgrid",
+                "The 3 points are collinear or too close together. "
+                "Please pick 3 distinct hex corners.",
+            )
+            self._define_hexgrid_btn.setChecked(False)
+            return
+
+        project = tool._project
+
+        target_hex_size = float(project.grid_config.hex_size)
+        scale_factor = target_hex_size / radius_world
+
+        old_scale = float(bg_layer.scale)
+        old_ox = float(bg_layer.offset_x)
+        old_oy = float(bg_layer.offset_y)
+        new_scale = old_scale * scale_factor
+
+        # Position: keep the clicked hex CENTER, but snap it to the nearest
+        # app-hex center so the image aligns with the grid.
+        cx, cy = center.x(), center.y()
+
+        layout = project.grid_config.create_layout()
+        nearest = pixel_to_hex(layout, cx, cy)
+        tcx, tcy = hex_to_pixel(layout, nearest)
+
+        # Required new offset so image pixel at old world (cx, cy)
+        # ends up at world (tcx, tcy) at the new scale.
+        new_ox = tcx - (cx - old_ox) * scale_factor
+        new_oy = tcy - (cy - old_oy) * scale_factor
+
+        # Convert the clicked hex center (world coords, in the OLD frame)
+        # into IMAGE pixel coords — this is the persistent anchor.
+        anchor_px = ((cx - old_ox) / old_scale, (cy - old_oy) / old_scale)
+
+        cmd = SetImageTransformCommand(
+            bg_layer, new_scale, new_ox, new_oy,
+            new_anchor_px=anchor_px,
+            new_anchor_orientation=orientation,
+            description="Fit Image to Hexgrid",
+        )
+        tool._command_stack.execute(cmd)
+
+        # Update UI widgets that mirror scale/offset
+        self._bg_zoom_slider.blockSignals(True)
+        self._bg_zoom_slider.setValue(int(max(1, min(500, round(new_scale * 100)))))
+        self._bg_zoom_slider.blockSignals(False)
+        if hasattr(self, "_bg_zoom_spin"):
+            self._bg_zoom_spin.blockSignals(True)
+            self._bg_zoom_spin.setValue(new_scale)
+            self._bg_zoom_spin.blockSignals(False)
+
+        self._define_hint_label.setVisible(False)
+        self._define_hexgrid_btn.blockSignals(True)
+        self._define_hexgrid_btn.setChecked(False)
+        self._define_hexgrid_btn.blockSignals(False)
+
+        # Warn if the detected image hex orientation differs from the map.
+        map_orientation = project.grid_config.orientation
+        warning = ""
+        if orientation and orientation != map_orientation:
+            warning = (
+                f"\n\n⚠ Warning: the image appears to have "
+                f"{orientation}-top hexes, but the map is configured as "
+                f"{map_orientation}-top. Snap-to-hex alignment will not "
+                f"work correctly. Either rotate the image or change the "
+                f"map orientation in Map Settings."
+            )
+
+        QMessageBox.information(
+            self.dock, "Define Hexgrid",
+            f"Image fitted to grid.\n\n"
+            f"Detected hex radius on image: {radius_world / old_scale:.1f} px\n"
+            f"Detected image orientation: {orientation}-top\n"
+            f"New image scale: {new_scale:.3f}× "
+            f"(was {old_scale:.3f}×)"
+            + warning,
+        )
 
     # ------------------------------------------------------------------
     # Image load

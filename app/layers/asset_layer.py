@@ -115,14 +115,51 @@ class AssetLayer(Layer):
         # Persistent QPainter held open during a single erase stroke
         self._stroke_painter: QPainter | None = None
 
+        # Over-grid filter state (transient during a paint_filtered() call).
+        # None = paint all objects (default), True/False = paint only matching.
+        self._filter_over_grid: bool | None = None
+        # Cached count of objects with draw_over_grid=True (O(1) via mutations)
+        self._over_grid_count: int = 0
+
+    @property
+    def has_over_grid_objects(self) -> bool:
+        """True if any asset has draw_over_grid enabled (O(1) cached)."""
+        return self._over_grid_count > 0
+
+    def notify_over_grid_changed(self) -> None:
+        """Call when an object's draw_over_grid flag has been toggled."""
+        self._over_grid_count = sum(1 for o in self.objects if o.draw_over_grid)
+        self._mark_render_dirty()
+
+    def paint_filtered(
+        self, painter: QPainter, viewport_rect: QRectF, layout: Layout,
+        over_grid: bool,
+    ) -> None:
+        """Paint only assets matching the over_grid flag.
+
+        Called by the canvas render pipeline: assets with draw_over_grid=False
+        are painted at the layer's normal Z-position (below the hex grid), and
+        assets with draw_over_grid=True are painted after the hex grid.
+        """
+        self._filter_over_grid = over_grid
+        try:
+            self.paint(painter, viewport_rect, layout)
+        finally:
+            self._filter_over_grid = None
+
     def add_asset(self, asset: AssetObject) -> None:
         self.objects.append(asset)
         self._spatial.insert(asset)
+        if asset.draw_over_grid:
+            self._over_grid_count += 1
         self._mark_render_dirty()
 
     def remove_asset(self, asset: AssetObject) -> None:
         self._spatial.remove(asset)
+        removed_over = any(o.draw_over_grid for o in self.objects if o.id == asset.id)
         self.objects = [o for o in self.objects if o.id != asset.id]
+        if removed_over:
+            self._over_grid_count = max(0, self._over_grid_count - 1)
         self._mark_render_dirty()
 
     def has_asset_at(self, image_path: str, x: float, y: float) -> bool:
@@ -349,6 +386,12 @@ class AssetLayer(Layer):
         mp.drawImage(QPointF(0.0, 0.0), self.mask_image)
         mp.end()
 
+    def _filter_matches(self, asset: AssetObject) -> bool:
+        """Return True if the asset should be painted under the current filter."""
+        if self._filter_over_grid is None:
+            return True
+        return asset.draw_over_grid == self._filter_over_grid
+
     def paint(self, painter: QPainter, viewport_rect: QRectF, layout: Layout) -> None:
         if (self._gfx_effects_enabled and self.shadow_enabled) or self.mask_image is not None:
             # Composite path: needed for shadow and/or erase mask.
@@ -370,6 +413,7 @@ class AssetLayer(Layer):
                 round(bx, 1), round(by, 1),
                 round(viewport_rect.width(), 1), round(viewport_rect.height(), 1),
                 round(device_scale, 4),
+                self._filter_over_grid,
             )
             if self._composite_cache is None or self._composite_cache_key != cache_key:
                 self._composite_cache = self._build_composite(viewport_rect, device_scale)
@@ -399,6 +443,8 @@ class AssetLayer(Layer):
             visible_ids = self._spatial.query_rect(viewport_rect)
             for asset in self.objects:
                 if asset.id not in visible_ids:
+                    continue
+                if not self._filter_matches(asset):
                     continue
                 if not viewport_rect.intersects(asset.bounding_rect()):
                     continue
@@ -444,6 +490,8 @@ class AssetLayer(Layer):
         visible_ids = self._spatial.query_rect(viewport_rect)
         for asset in self.objects:
             if asset.id not in visible_ids:
+                continue
+            if not self._filter_matches(asset):
                 continue
             if not viewport_rect.intersects(asset.bounding_rect()):
                 continue
@@ -645,4 +693,5 @@ class AssetLayer(Layer):
         for obj_data in data.get("objects", []):
             layer.objects.append(AssetObject.deserialize(obj_data))
         layer._spatial.rebuild(layer.objects)
+        layer._over_grid_count = sum(1 for o in layer.objects if o.draw_over_grid)
         return layer

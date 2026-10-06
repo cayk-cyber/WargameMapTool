@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPainterPath, QPaintEvent, QPixmap, QWheelEvent
+from PySide6.QtGui import (
+    QColor, QFont, QMouseEvent, QPainter, QPainterPath, QPaintEvent,
+    QPen, QPixmap, QPolygonF, QWheelEvent,
+)
 from PySide6.QtWidgets import QWidget
 
-from app.hex.hex_math import Hex, pixel_to_hex
+from app.hex.hex_math import Hex, hex_corners, pixel_to_hex
+from app.layers.asset_layer import AssetLayer
 from app.layers.background_layer import BackgroundImageLayer
 from app.layers.fill_layer import FillLayer
 from app.layers.hexside_layer import HexsideLayer
@@ -24,6 +28,9 @@ class CanvasWidget(QWidget):
     ZOOM_FACTOR = 1.15
 
     viewport_changed = Signal()
+    # Emitted when the user clicks a hex while overview selection mode is active.
+    # Args: (hex_coord, mouse_button_int, keyboard_modifiers_int)
+    overview_hex_clicked = Signal(object, int, int)
 
     def __init__(self, project: Project, parent=None):
         super().__init__(parent)
@@ -94,6 +101,13 @@ class CanvasWidget(QWidget):
         self._cached_layout = None
         self._cached_layout_key: tuple = ()
 
+        # Terrain Overview selection mode.  When active, left/right clicks
+        # emit overview_hex_clicked instead of forwarding to the active tool,
+        # and _overview_slots is drawn as an overlay (list of slots, each
+        # slot = list of 1 or 2 Hex).
+        self._overview_mode: bool = False
+        self._overview_slots: list[list[Hex]] = []
+
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMinimumSize(400, 300)
@@ -101,6 +115,25 @@ class CanvasWidget(QWidget):
     def set_tool_manager(self, tool_manager):
         self._tool_manager = tool_manager
         tool_manager.cursor_changed.connect(self._restore_cursor)
+
+    # --- Terrain Overview selection mode ---
+
+    def set_overview_mode(self, enabled: bool) -> None:
+        """Enable/disable overview hex-selection mode."""
+        self._overview_mode = enabled
+        if enabled:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        else:
+            self._restore_cursor()
+        self.update()
+
+    def is_overview_mode(self) -> bool:
+        return self._overview_mode
+
+    def set_overview_slots(self, slots: list[list[Hex]]) -> None:
+        """Set the current overview slot list (drawn as overlay)."""
+        self._overview_slots = list(slots)
+        self.update()
 
     def set_cache_rebuild_delay(self, ms: int) -> None:
         """Set the deferred cache rebuild delay in milliseconds.
@@ -570,6 +603,80 @@ class CanvasWidget(QWidget):
         layer.paint(painter, viewport, layout)
         painter.restore()
 
+    def _paint_overview_overlay(self, painter: QPainter, layout) -> None:
+        """Paint the terrain-overview selection overlay: slot polygons + slot numbers."""
+        if not self._overview_slots:
+            # Draw hover hint when nothing selected yet
+            if self._hover_hex is not None:
+                corners = hex_corners(layout, self._hover_hex)
+                poly = QPolygonF([QPointF(x, y) for x, y in corners])
+                painter.save()
+                painter.setBrush(QColor(80, 160, 255, 60))
+                painter.setPen(QPen(QColor(30, 90, 220, 200), 2.0))
+                painter.drawPolygon(poly)
+                painter.restore()
+            return
+
+        # Uniform highlight color for all selected hexes
+        fill = QColor(80, 160, 255, 90)
+        outline = QColor(30, 90, 220)
+
+        for i, slot in enumerate(self._overview_slots):
+            union = QPainterPath()
+            union.setFillRule(Qt.FillRule.WindingFill)
+            cx = cy = 0.0
+            for h in slot:
+                corners = hex_corners(layout, h)
+                poly = QPolygonF([QPointF(x, y) for x, y in corners])
+                union.addPolygon(poly)
+                hx, hy = 0.0, 0.0
+                for x, y in corners:
+                    hx += x
+                    hy += y
+                cx += hx / 6.0
+                cy += hy / 6.0
+            cx /= max(1, len(slot))
+            cy /= max(1, len(slot))
+
+            painter.save()
+            painter.setBrush(fill)
+            painter.setPen(QPen(outline, 2.5))
+            painter.drawPath(union)
+            painter.restore()
+
+            # Slot number badge in the centroid
+            painter.save()
+            label = str(i + 1)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(0, 0, 0, 180))
+            hex_size = self._project.grid_config.hex_size
+            radius = hex_size * 0.35
+            painter.drawEllipse(QPointF(cx, cy), radius, radius)
+            font = QFont()
+            font.setBold(True)
+            font.setPixelSize(max(10, int(hex_size * 0.55)))
+            painter.setFont(font)
+            painter.setPen(QColor(255, 255, 255))
+            metrics = painter.fontMetrics()
+            tw = metrics.horizontalAdvance(label)
+            th = metrics.ascent() - metrics.descent()
+            painter.drawText(
+                QPointF(cx - tw / 2.0, cy + th / 2.0), label
+            )
+            painter.restore()
+
+        # Also highlight current hover hex if not already selected
+        if self._hover_hex is not None:
+            already = any(self._hover_hex in slot for slot in self._overview_slots)
+            if not already:
+                corners = hex_corners(layout, self._hover_hex)
+                poly = QPolygonF([QPointF(x, y) for x, y in corners])
+                painter.save()
+                painter.setBrush(QColor(255, 255, 255, 40))
+                painter.setPen(QPen(QColor(255, 255, 255, 200), 1.5, Qt.PenStyle.DashLine))
+                painter.drawPolygon(poly)
+                painter.restore()
+
     def _paint_global_lighting(self, painter: QPainter, config) -> None:
         """Draw a semi-transparent color tint over the hex area (not the border zone)."""
         if not config.global_lighting_enabled or config.global_lighting_opacity <= 0:
@@ -673,16 +780,18 @@ class CanvasWidget(QWidget):
                         self._cached_fill_colors, self._cached_fill_textures
                     )
 
-        over_grid_layers: list[SketchLayer | TextLayer] = []
+        over_grid_layers: list = []
         for layer in self._project.layer_stack:
             if not layer.visible:
                 continue
-            # SketchLayer / TextLayer with over-grid objects need split rendering
-            if isinstance(layer, (SketchLayer, TextLayer)) and layer.has_over_grid_objects:
+            # Sketch / Text / Asset layers with over-grid objects need split rendering
+            if isinstance(layer, (SketchLayer, TextLayer, AssetLayer)) and layer.has_over_grid_objects:
                 over_grid_layers.append(layer)
                 # Paint only below-grid objects (no pixmap cache for split layers)
                 painter.save()
                 painter.setOpacity(layer.opacity)
+                if layer.clip_to_grid:
+                    painter.setClipPath(grid_clip)
                 layer.paint_filtered(painter, viewport, layout, over_grid=False)
                 painter.restore()
                 continue
@@ -800,14 +909,21 @@ class CanvasWidget(QWidget):
         for layer in over_grid_layers:
             painter.save()
             painter.setOpacity(layer.opacity)
+            if layer.clip_to_grid:
+                painter.setClipPath(grid_clip)
             layer.paint_filtered(painter, viewport, layout, over_grid=True)
             painter.restore()
 
-        # 9. Paint tool overlay
-        if self._tool_manager and self._tool_manager.active_tool:
+        # 9. Paint tool overlay (suppressed while in overview selection mode)
+        if (self._tool_manager and self._tool_manager.active_tool
+                and not self._overview_mode):
             self._tool_manager.active_tool.paint_overlay(
                 painter, viewport, layout, self._hover_hex
             )
+
+        # 9b. Overview selection overlay
+        if self._overview_mode:
+            self._paint_overview_overlay(painter, layout)
 
         painter.end()
 
@@ -840,9 +956,18 @@ class CanvasWidget(QWidget):
             self._right_is_panning = False
             return
 
-        # Left mouse: forward to tool
+        # Left mouse: forward to tool (or overview mode)
         world_pos = self.screen_to_world(event.position())
         hex_coord = self._world_hex(world_pos)
+
+        if self._overview_mode:
+            if self._project.grid_config.is_valid_hex(hex_coord):
+                self.overview_hex_clicked.emit(
+                    hex_coord,
+                    int(event.button().value),
+                    int(event.modifiers().value),
+                )
+            return
 
         if self._tool_manager and self._tool_manager.active_tool:
             self._tool_manager.active_tool.mouse_press(event, world_pos, hex_coord)
@@ -913,6 +1038,16 @@ class CanvasWidget(QWidget):
                 # Was a short click - forward to tool as right-click
                 world_pos = self.screen_to_world(self._right_press_pos)
                 hex_coord = self._world_hex(world_pos)
+                if self._overview_mode:
+                    if self._project.grid_config.is_valid_hex(hex_coord):
+                        self.overview_hex_clicked.emit(
+                            hex_coord,
+                            int(Qt.MouseButton.RightButton.value),
+                            int(event.modifiers().value),
+                        )
+                    self._right_press_pos = None
+                    self.update()
+                    return
                 if self._tool_manager and self._tool_manager.active_tool:
                     self._tool_manager.active_tool.mouse_press(event, world_pos, hex_coord)
                     self._tool_manager.active_tool.mouse_release(event, world_pos, hex_coord)

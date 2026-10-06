@@ -403,17 +403,10 @@ class TextureBrowserSidebar(QDockWidget):
         if not tex.exists():
             return None
 
-        image = QImage(tex.file_path())
-        if image.isNull():
+        from app.io.texture_thumb_cache import load_thumb
+        pixmap = load_thumb(tex.file_path(), SIDEBAR_THUMB)
+        if pixmap is None:
             return None
-
-        scaled = image.scaled(
-            SIDEBAR_THUMB,
-            SIDEBAR_THUMB,
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        pixmap = QPixmap.fromImage(scaled)
         self._thumb_cache[tex.id] = pixmap
         return pixmap
 

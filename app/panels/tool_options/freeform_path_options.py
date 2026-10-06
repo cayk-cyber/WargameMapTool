@@ -1305,15 +1305,10 @@ class FreeformPathOptions:
             return self._texture_thumb_cache[tex.id]
         if not tex.exists():
             return None
-        image = QImage(tex.file_path())
-        if image.isNull():
+        from app.io.texture_thumb_cache import load_thumb
+        pixmap = load_thumb(tex.file_path(), 48)
+        if pixmap is None:
             return None
-        scaled = image.scaled(
-            48, 48,
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        pixmap = QPixmap.fromImage(scaled)
         self._texture_thumb_cache[tex.id] = pixmap
         return pixmap
 

@@ -25,6 +25,7 @@ from app.panels.tool_options.hexside_options import HexsideOptions
 from app.panels.tool_options.path_options import PathOptions
 from app.panels.tool_options.freeform_path_options import FreeformPathOptions
 from app.panels.tool_options.asset_options import AssetOptions
+from app.panels.tool_options.shape_options import ShapeOptions
 from app.panels.tool_options.sketch_options import SketchOptions
 from app.tools.asset_tool import AssetTool
 from app.tools.background_tool import BackgroundTool
@@ -34,6 +35,7 @@ from app.tools.fill_tool import FillTool
 from app.tools.freeform_path_tool import FreeformPathTool
 from app.tools.hexside_tool import HexsideTool
 from app.tools.path_tool import PathTool
+from app.tools.shape_tool import ShapeTool
 from app.tools.sketch_tool import SketchTool
 from app.tools.text_tool import TextTool
 from app.tools.tool_manager import ToolManager
@@ -84,6 +86,7 @@ class ToolOptionsPanel(QDockWidget):
         self._path_options = PathOptions(self)
         self._freeform_path_options = FreeformPathOptions(self)
         self._asset_options = AssetOptions(self)
+        self._shape_options = ShapeOptions(self)
         self._sketch_options = SketchOptions(self)
 
         tool_manager.tool_changed.connect(self._on_tool_changed)
@@ -233,6 +236,8 @@ class ToolOptionsPanel(QDockWidget):
                 self._options_widget = self._path_options.create(tool)
             elif isinstance(tool, FreeformPathTool):
                 self._options_widget = self._freeform_path_options.create(tool)
+            elif isinstance(tool, ShapeTool):
+                self._options_widget = self._shape_options.create(tool)
             elif isinstance(tool, SketchTool):
                 self._options_widget = self._sketch_options.create(tool)
 
@@ -265,6 +270,7 @@ class ToolOptionsPanel(QDockWidget):
         self._hexside_options.close_sidebar()
         self._path_options.close_sidebar()
         self._freeform_path_options.close_sidebar()
+        self._shape_options.close_sidebar()
         self._sketch_options.close_sidebar()
         self._text_options.close_sidebar()
 
@@ -279,6 +285,7 @@ class ToolOptionsPanel(QDockWidget):
         if isinstance(tool, HexsideTool):       return self._hexside_options
         if isinstance(tool, PathTool):          return self._path_options
         if isinstance(tool, FreeformPathTool):  return self._freeform_path_options
+        if isinstance(tool, ShapeTool):         return self._shape_options
         if isinstance(tool, SketchTool):        return self._sketch_options
         return None
 
@@ -292,6 +299,7 @@ class ToolOptionsPanel(QDockWidget):
         all_builders = [
             self._fill_options, self._border_options, self._draw_options,
             self._hexside_options, self._path_options, self._freeform_path_options,
+            self._shape_options,
         ]
         for builder in all_builders:
             if hasattr(builder, "refresh_palette_catalog"):

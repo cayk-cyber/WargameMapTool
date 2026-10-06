@@ -205,6 +205,20 @@ class BackgroundTool(Tool):
         self._on_selection_changed: callable | None = None
         self._on_erase_size_changed: callable | None = None
 
+        # Define-hexgrid picker state
+        self.defining_hexgrid: bool = False
+        self._hex_points: list[QPointF] = []  # world coords of clicked corners
+        # Callback: (center_world, radius_world, orientation) -> None
+        self.on_hexgrid_defined: callable | None = None
+        # Callback: () -> None, fired when picker is cancelled (Escape or
+        # programmatic cancel) so UI can un-check the toggle button.
+        self.on_hexgrid_cancelled: callable | None = None
+
+        # Snap image translation so a chosen image-hex-center lands on the
+        # nearest app-hex center after each drag.  Requires the image scale
+        # to have been fitted first (via Define Hexgrid).
+        self.snap_image_to_hex: bool = False
+
     def reset_to_defaults(self) -> None:
         """Reset all user-facing settings to constructor defaults."""
         self.locked = False
@@ -219,6 +233,8 @@ class BackgroundTool(Tool):
 
     @property
     def cursor(self) -> Qt.CursorShape:
+        if self.defining_hexgrid:
+            return Qt.CursorShape.CrossCursor
         if self.edit_mode == "move":
             if self.locked:
                 return Qt.CursorShape.ArrowCursor
@@ -226,11 +242,131 @@ class BackgroundTool(Tool):
         return Qt.CursorShape.CrossCursor
 
     # ------------------------------------------------------------------
+    # Define-Hexgrid picker
+    # ------------------------------------------------------------------
+
+    def start_define_hexgrid(self) -> None:
+        """Enter hex-corner picking mode.  User clicks 3 corners of a hex on the image."""
+        self.defining_hexgrid = True
+        self._hex_points = []
+
+    def cancel_define_hexgrid(self) -> None:
+        """Exit picking mode without applying. Notifies the UI callback."""
+        was_defining = self.defining_hexgrid
+        self.defining_hexgrid = False
+        self._hex_points = []
+        if was_defining and self.on_hexgrid_cancelled is not None:
+            self.on_hexgrid_cancelled()
+
+    @staticmethod
+    def _circumcircle(p0: QPointF, p1: QPointF, p2: QPointF) -> tuple[QPointF, float] | None:
+        """Return (center, radius) of the circle through 3 non-collinear points."""
+        ax, ay = p0.x(), p0.y()
+        bx, by = p1.x(), p1.y()
+        cx, cy = p2.x(), p2.y()
+        d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+        if abs(d) < 1e-9:
+            return None  # collinear
+        ux = ((ax * ax + ay * ay) * (by - cy)
+              + (bx * bx + by * by) * (cy - ay)
+              + (cx * cx + cy * cy) * (ay - by)) / d
+        uy = ((ax * ax + ay * ay) * (cx - bx)
+              + (bx * bx + by * by) * (ax - cx)
+              + (cx * cx + cy * cy) * (bx - ax)) / d
+        center = QPointF(ux, uy)
+        r = ((ax - ux) ** 2 + (ay - uy) ** 2) ** 0.5
+        return center, r
+
+    def _snap_image_offset(self) -> bool:
+        """Snap the image so its hex-anchor pixel lands on the nearest map
+        hex center.
+
+        Requires ``bg_layer.hex_anchor_px`` (set by Define Hexgrid).  Returns
+        True when a snap was applied, False when there is no anchor or the
+        image is already aligned.
+        """
+        bg_layer = self.find_background_layer()
+        if bg_layer is None or not bg_layer.has_image():
+            return False
+        anchor = bg_layer.hex_anchor_px
+        if anchor is None:
+            return False
+        from app.hex.hex_math import hex_to_pixel, pixel_to_hex
+        cfg = self._project.grid_config
+        layout = cfg.create_layout()
+        # World position of the image's hex-anchor pixel at the current
+        # scale + offset.
+        ox, oy = float(bg_layer.offset_x), float(bg_layer.offset_y)
+        scale = float(bg_layer.scale)
+        ax, ay = float(anchor[0]), float(anchor[1])
+        world_ax = ox + ax * scale
+        world_ay = oy + ay * scale
+        # Nearest map hex center to the anchor's current world position.
+        nearest = pixel_to_hex(layout, world_ax, world_ay)
+        tcx, tcy = hex_to_pixel(layout, nearest)
+        # Shift offset so anchor lands on tcx, tcy.
+        new_ox = tcx - ax * scale
+        new_oy = tcy - ay * scale
+        if abs(new_ox - ox) < 1e-6 and abs(new_oy - oy) < 1e-6:
+            return False
+        bg_layer.offset_x = new_ox
+        bg_layer.offset_y = new_oy
+        bg_layer.mark_dirty()
+        self._project.layer_stack.layers_changed.emit()
+        if self._on_offset_changed:
+            self._on_offset_changed()
+        return True
+
+    @staticmethod
+    def _detect_hex_orientation(
+        center: QPointF, points: list[QPointF],
+    ) -> str:
+        """Return "flat" or "pointy" based on the angles from center to the
+        clicked corner points.
+
+        Flat-top hex corners lie at 0/60/120/180/240/300°; pointy-top at
+        30/90/150/210/270/330°.  We average |angle mod 60| across all points
+        and decide by whether the average is closer to 0 or 30.
+        """
+        import math
+        residuals: list[float] = []
+        for p in points:
+            dx = p.x() - center.x()
+            dy = p.y() - center.y()
+            if dx * dx + dy * dy < 1e-12:
+                continue
+            ang = math.degrees(math.atan2(dy, dx)) % 60.0
+            # distance to nearest of {0, 60}
+            residuals.append(min(ang, 60.0 - ang))
+        if not residuals:
+            return "flat"
+        avg = sum(residuals) / len(residuals)
+        # avg near 0 → flat-top; avg near 30 → pointy-top
+        return "flat" if avg < 15.0 else "pointy"
+
+    def _finalize_hexgrid_pick(self) -> None:
+        result = self._circumcircle(*self._hex_points)
+        points_copy = list(self._hex_points)
+        self.defining_hexgrid = False
+        self._hex_points = []
+        if result is None or self.on_hexgrid_defined is None:
+            return
+        center, radius = result
+        orientation = self._detect_hex_orientation(center, points_copy)
+        self.on_hexgrid_defined(center, radius, orientation)
+
+    # ------------------------------------------------------------------
     # Mouse events
     # ------------------------------------------------------------------
 
     def mouse_press(self, event: QMouseEvent, world_pos: QPointF, hex_coord: Hex) -> None:
         if event.button() != Qt.MouseButton.LeftButton:
+            return
+
+        if self.defining_hexgrid:
+            self._hex_points.append(QPointF(world_pos))
+            if len(self._hex_points) >= 3:
+                self._finalize_hexgrid_pick()
             return
 
         if self.edit_mode == "move":
@@ -357,6 +493,8 @@ class BackgroundTool(Tool):
     def mouse_release(self, event: QMouseEvent, world_pos: QPointF, hex_coord: Hex) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             if self.edit_mode == "move":
+                if self._is_dragging and self.snap_image_to_hex:
+                    self._snap_image_offset()
                 self._is_dragging = False
                 self._drag_start_world = None
             elif self.edit_mode == "paint" and self._painting:
@@ -393,6 +531,10 @@ class BackgroundTool(Tool):
     # Key events
     # ------------------------------------------------------------------
 
+    def key_press(self, event) -> None:
+        if self.defining_hexgrid and event.key() == Qt.Key.Key_Escape:
+            self.cancel_define_hexgrid()
+
     def key_release(self, event) -> None:
         # Stop size drag if Ctrl is released mid-drag
         if self._erase_size_dragging and event.key() == Qt.Key.Key_Control:
@@ -409,6 +551,35 @@ class BackgroundTool(Tool):
         layout: Layout,
         hover_hex: Hex | None,
     ) -> None:
+        # Define-hexgrid mode: draw clicked corner points + circle preview
+        if self.defining_hexgrid:
+            painter.save()
+            pen = QPen(QColor(0, 200, 255), 2.0)
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            painter.setBrush(QColor(0, 200, 255, 120))
+            r_marker = 6.0
+            for i, p in enumerate(self._hex_points):
+                painter.drawEllipse(p, r_marker, r_marker)
+                # Number label next to the marker
+                label_pen = QPen(QColor(0, 0, 0))
+                label_pen.setCosmetic(True)
+                painter.setPen(label_pen)
+                painter.drawText(p + QPointF(8, -8), str(i + 1))
+                painter.setPen(pen)
+            # Preview circle after 3 points collected (before finalize)
+            if len(self._hex_points) == 3:
+                result = self._circumcircle(*self._hex_points)
+                if result is not None:
+                    center, radius = result
+                    preview_pen = QPen(QColor(0, 200, 255), 2.0, Qt.PenStyle.DashLine)
+                    preview_pen.setCosmetic(True)
+                    painter.setPen(preview_pen)
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.drawEllipse(center, radius, radius)
+            painter.restore()
+            return  # skip other overlays while picking
+
         # In move mode: show hex hover highlight
         if self.edit_mode == "move" and hover_hex is not None:
             corners = hex_corners(layout, hover_hex)

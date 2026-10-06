@@ -2374,14 +2374,10 @@ class DrawOptions:
             return self._texture_thumb_cache[tex.id]
         if not tex.exists():
             return None
-        pixmap = QPixmap(tex.file_path())
-        if pixmap.isNull():
+        from app.io.texture_thumb_cache import load_thumb
+        pixmap = load_thumb(tex.file_path(), _TEX_THUMB)
+        if pixmap is None:
             return None
-        pixmap = pixmap.scaled(
-            _TEX_THUMB, _TEX_THUMB,
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
         self._texture_thumb_cache[tex.id] = pixmap
         return pixmap
 

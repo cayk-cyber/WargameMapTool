@@ -385,6 +385,7 @@ class NewMapDialog(QDialog):
         self._coord_format_combo.addItem("0101", "numeric")
         self._coord_format_combo.addItem("01.01", "numeric_dot")
         self._coord_format_combo.addItem("A1", "letter")
+        self._coord_format_combo.addItem("A1, AA1, BB1", "letter_rep")
         self._coord_format_combo.addItem("1,1", "plain")
         self._coord_format_combo.setCurrentIndex(1)  # Default: 01.01
         self._coord_format_combo.setEnabled(False)

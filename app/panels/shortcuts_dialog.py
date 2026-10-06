@@ -49,6 +49,7 @@ _SECTIONS: list[tuple[str, list[tuple[str, str]]]] = [
         ("Ctrl+Shift+C", "Calculate Grid"),
         ("Ctrl+Shift+R", "Render Layer to Image"),
         ("—",            "Create Random Map (menu only)"),
+        ("—",            "Create Terrain Overview (menu only)"),
     ]),
     ("View", [
         ("Ctrl+Shift+G", "Show / Hide Grid"),
@@ -81,6 +82,7 @@ _SECTIONS: list[tuple[str, list[tuple[str, str]]]] = [
         ("P", "Path Tool (Center-to-Center)"),
         ("R", "Path Tool (Freeform)"),
         ("S", "Sketch Tool"),
+        ("G", "Shape Tool"),
     ]),
     ("Background Tool \u2013 Image Mode", [
         ("Left Drag",  "Move background image (when not locked)"),
@@ -178,6 +180,17 @@ _SECTIONS: list[tuple[str, list[tuple[str, str]]]] = [
         ("Drag waypoint","Move waypoint"),
         ("Delete",       "Remove selected path"),
         ("Escape",       "Deselect"),
+    ]),
+    ("Shape Tool – Draw Mode", [
+        ("Left Drag",   "Draw filled shape (freehand)"),
+        ("Right Click", "Delete shape under cursor"),
+        ("Escape",      "Cancel current stroke"),
+    ]),
+    ("Shape Tool – Select Mode", [
+        ("Left Click", "Select shape"),
+        ("Drag body",  "Move shape"),
+        ("Delete",     "Remove selected shape"),
+        ("Escape",     "Deselect"),
     ]),
     ("Sketch Tool – Draw Mode", [
         ("Left Drag",   "Draw shape"),
