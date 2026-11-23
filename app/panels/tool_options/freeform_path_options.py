@@ -48,7 +48,13 @@ from app.io.texture_library import (
     load_catalog as load_texture_catalog,
 )
 from app.panels.texture_manager_dialog import TextureManagerDialog
-from app.panels.tool_options.helpers import update_color_btn
+from app.panels.tool_options.helpers import (
+    install_texture_doubleclick,
+    make_palette_row,
+    make_palette_swatch,
+    style_palette_swatch,
+    update_color_btn,
+)
 from app.panels.tool_options.sidebar_widgets import (
     PathPresetSidebar,
     TextureBrowserSidebar,
@@ -91,6 +97,18 @@ class FreeformPathOptions:
         self._bg_texture_browser_buttons: dict[str, QToolButton] = {}
         self._fp_bg_palette_color_buttons: list[QPushButton] = []
         self._fp_bg_selected_palette_idx: int = -1
+        # BG2 (second background path) browser state — mirror of bg1.
+        self._fp_bg2_texture_sidebar: TextureBrowserSidebar | None = None
+        self._selected_bg2_browser_texture: LibraryTexture | None = None
+        self._bg2_texture_browser_buttons: dict[str, QToolButton] = {}
+        self._fp_bg2_palette_color_buttons: list[QPushButton] = []
+        self._fp_bg2_selected_palette_idx: int = -1
+        # BG3 (third background path) browser state — mirror of bg2.
+        self._fp_bg3_texture_sidebar: TextureBrowserSidebar | None = None
+        self._selected_bg3_browser_texture: LibraryTexture | None = None
+        self._bg3_texture_browser_buttons: dict[str, QToolButton] = {}
+        self._fp_bg3_palette_color_buttons: list[QPushButton] = []
+        self._fp_bg3_selected_palette_idx: int = -1
 
     def create(self, tool: FreeformPathTool) -> QWidget:
         widget = QWidget()
@@ -105,14 +123,16 @@ class FreeformPathOptions:
         mode_group = QGroupBox("Mode")
         mode_gl = QVBoxLayout(mode_group)
         mode_gl.setContentsMargins(6, 4, 6, 4)
-        mode_btn_layout = QHBoxLayout()
+        mode_gl.setSpacing(4)
 
         draw_btn = QPushButton("Draw")
         draw_btn.setCheckable(True)
         draw_btn.setChecked(tool.mode != "select")  # L07: init from tool state
+        draw_btn.setToolTip("Click and drag to draw freehand paths")
         select_btn = QPushButton("Select")
         select_btn.setCheckable(True)
         select_btn.setChecked(tool.mode == "select")
+        select_btn.setToolTip("Click to select existing paths and drag waypoints")
 
         self._fp_mode_group = QButtonGroup(widget)
         self._fp_mode_group.setExclusive(True)
@@ -120,10 +140,11 @@ class FreeformPathOptions:
         self._fp_mode_group.addButton(select_btn, 1)
         self._fp_mode_group.idToggled.connect(self._on_mode_changed)
 
-        mode_btn_layout.addWidget(draw_btn)
-        mode_btn_layout.addWidget(select_btn)
-        mode_btn_layout.addStretch()
-        mode_gl.addLayout(mode_btn_layout)
+        mode_grid = QGridLayout()
+        mode_grid.setSpacing(4)
+        mode_grid.addWidget(draw_btn, 0, 0)
+        mode_grid.addWidget(select_btn, 0, 1)
+        mode_gl.addLayout(mode_grid)
 
         layout.addWidget(mode_group)
 
@@ -131,6 +152,7 @@ class FreeformPathOptions:
         preset_group = QGroupBox("Presets")
         preset_gl = QVBoxLayout(preset_group)
         preset_gl.setContentsMargins(6, 4, 6, 4)
+        preset_gl.setSpacing(4)
 
         # Preview label
         self._fp_preview = QLabel()
@@ -150,6 +172,7 @@ class FreeformPathOptions:
         combo_layout = QHBoxLayout()
         self._fp_combo = QComboBox()
         self._fp_combo.setMinimumWidth(60)
+        self._fp_combo.setToolTip("Select a saved freeform path preset")
         self._fp_combo.currentTextChanged.connect(self._fp_on_selected)
         combo_layout.addWidget(self._fp_combo, stretch=1)
         preset_gl.addLayout(combo_layout)
@@ -173,7 +196,7 @@ class FreeformPathOptions:
         save_btn.clicked.connect(self._fp_on_save)
         btn_layout.addWidget(save_btn)
 
-        del_btn = QPushButton("Del")
+        del_btn = QPushButton("Delete")
         del_btn.setToolTip("Delete selected preset")
         del_btn.clicked.connect(self._fp_on_delete)
         btn_layout.addWidget(del_btn)
@@ -189,20 +212,24 @@ class FreeformPathOptions:
         main_group = QGroupBox("Main Path")
         main_gl = QVBoxLayout(main_group)
         main_gl.setContentsMargins(6, 4, 6, 4)
+        main_gl.setSpacing(4)
 
         # ===== Paint mode selector =====
         paint_mode_group = QGroupBox("Paint Mode")
         pm_gl = QVBoxLayout(paint_mode_group)
         pm_gl.setContentsMargins(6, 4, 6, 4)
+        pm_gl.setSpacing(4)
         pm_btn_layout = QHBoxLayout()
 
         is_texture = bool(tool.texture_id)
         pm_color_btn = QPushButton("Color")
         pm_color_btn.setCheckable(True)
         pm_color_btn.setChecked(not is_texture)
+        pm_color_btn.setToolTip("Paint the path with a solid color")
         pm_texture_btn = QPushButton("Texture")
         pm_texture_btn.setCheckable(True)
         pm_texture_btn.setChecked(is_texture)
+        pm_texture_btn.setToolTip("Paint the path with a texture image")
 
         self._fp_paint_mode_group = QButtonGroup(widget)
         self._fp_paint_mode_group.setExclusive(True)
@@ -212,7 +239,6 @@ class FreeformPathOptions:
 
         pm_btn_layout.addWidget(pm_color_btn)
         pm_btn_layout.addWidget(pm_texture_btn)
-        pm_btn_layout.addStretch()
         pm_gl.addLayout(pm_btn_layout)
         main_gl.addWidget(paint_mode_group)
 
@@ -224,11 +250,13 @@ class FreeformPathOptions:
         self._fp_color_group = QGroupBox("Color")
         color_gl = QVBoxLayout(self._fp_color_group)
         color_gl.setContentsMargins(6, 4, 6, 4)
+        color_gl.setSpacing(4)
 
         color_row = QHBoxLayout()
         color_row.addWidget(QLabel("Color:"))
         self._fp_color_btn = QPushButton()
         self._fp_color_btn.setFixedSize(40, 25)
+        self._fp_color_btn.setToolTip("Click to pick the path color")
         update_color_btn(self._fp_color_btn, QColor(tool.color))
         self._fp_color_btn.clicked.connect(self._on_color_pick)
         color_row.addWidget(self._fp_color_btn)
@@ -241,7 +269,8 @@ class FreeformPathOptions:
         color_gl.addWidget(separator)
 
         self._fp_palette_combo = QComboBox()
-        color_gl.addWidget(self._fp_palette_combo)
+        self._fp_palette_combo.setToolTip("Choose a color palette for quick color selection")
+        color_gl.addLayout(make_palette_row(self._fp_palette_combo, self.dock))
 
         self._fp_color_grid_widget = QWidget()
         self._fp_color_grid_layout = QGridLayout(self._fp_color_grid_widget)
@@ -255,12 +284,14 @@ class FreeformPathOptions:
         self._fp_texture_group = QGroupBox("Texture")
         tex_gl = QVBoxLayout(self._fp_texture_group)
         tex_gl.setContentsMargins(6, 4, 6, 4)
+        tex_gl.setSpacing(4)
 
         # Game filter
         tex_game_row = QHBoxLayout()
         tex_game_row.addWidget(QLabel("Game:"))
         self._fp_tex_game_combo = QComboBox()
         self._fp_tex_game_combo.setMinimumWidth(80)
+        self._fp_tex_game_combo.setToolTip("Filter textures by game")
         self._fp_tex_game_combo.currentTextChanged.connect(self._on_tex_filter_changed)
         tex_game_row.addWidget(self._fp_tex_game_combo, stretch=1)
         tex_gl.addLayout(tex_game_row)
@@ -270,6 +301,7 @@ class FreeformPathOptions:
         tex_cat_row.addWidget(QLabel("Category:"))
         self._fp_tex_category_combo = QComboBox()
         self._fp_tex_category_combo.setMinimumWidth(80)
+        self._fp_tex_category_combo.setToolTip("Filter textures by category")
         self._fp_tex_category_combo.currentTextChanged.connect(
             self._on_tex_filter_changed
         )
@@ -281,6 +313,7 @@ class FreeformPathOptions:
         tex_search_row.addWidget(QLabel("Search:"))
         self._fp_tex_search_edit = QLineEdit()
         self._fp_tex_search_edit.setPlaceholderText("Filter by name...")
+        self._fp_tex_search_edit.setToolTip("Search textures by display name")
         self._fp_tex_search_edit.textChanged.connect(self._on_tex_filter_changed)
         tex_search_row.addWidget(self._fp_tex_search_edit, stretch=1)
         tex_gl.addLayout(tex_search_row)
@@ -288,8 +321,7 @@ class FreeformPathOptions:
         # Thumbnail grid
         self._fp_tex_scroll = QScrollArea()
         self._fp_tex_scroll.setWidgetResizable(True)
-        self._fp_tex_scroll.setMinimumHeight(80)
-        self._fp_tex_scroll.setMaximumHeight(200)
+        self._fp_tex_scroll.setFixedHeight(210)
         self._fp_tex_grid_container = QWidget()
         self._fp_tex_grid_layout = QGridLayout(self._fp_tex_grid_container)
         self._fp_tex_grid_layout.setSpacing(4)
@@ -300,9 +332,11 @@ class FreeformPathOptions:
         # Manager + Expand buttons
         tex_btn_row = QHBoxLayout()
         tex_mgr_btn = QPushButton("Manager...")
+        tex_mgr_btn.setToolTip("Open the texture manager to import or remove textures")
         tex_mgr_btn.clicked.connect(self._on_open_texture_manager)
         tex_btn_row.addWidget(tex_mgr_btn)
         self._fp_tex_expand_btn = QPushButton("Expand")
+        self._fp_tex_expand_btn.setToolTip("Show all textures in expanded sidebar")
         self._fp_tex_expand_btn.setCheckable(True)
         self._fp_tex_expand_btn.clicked.connect(self._on_toggle_texture_sidebar)
         tex_btn_row.addWidget(self._fp_tex_expand_btn)
@@ -315,11 +349,12 @@ class FreeformPathOptions:
         tex_gl.addWidget(tex_sep)
 
         # Zoom
-        tex_gl.addWidget(QLabel("Zoom:"))
         tex_zoom_row = QHBoxLayout()
+        tex_zoom_row.addWidget(QLabel("Zoom:"))
         self._fp_tex_zoom_slider = QSlider(Qt.Orientation.Horizontal)
         self._fp_tex_zoom_slider.setRange(1, 100)  # 0.1-10.0
         self._fp_tex_zoom_slider.setValue(int(tool.texture_zoom * 10))
+        self._fp_tex_zoom_slider.setToolTip("Scale the path texture (0.1x – 10.0x)")
         self._fp_tex_zoom_slider.valueChanged.connect(self._on_fp_tex_zoom_slider)
         tex_zoom_row.addWidget(self._fp_tex_zoom_slider, stretch=1)
         self._fp_tex_zoom_spin = QDoubleSpinBox()
@@ -329,16 +364,18 @@ class FreeformPathOptions:
         self._fp_tex_zoom_spin.setSuffix("x")
         self._fp_tex_zoom_spin.setValue(tool.texture_zoom)
         self._fp_tex_zoom_spin.setFixedWidth(70)
+        self._fp_tex_zoom_spin.setToolTip("Scale the path texture (0.1x – 10.0x)")
         self._fp_tex_zoom_spin.valueChanged.connect(self._on_fp_tex_zoom_spin)
         tex_zoom_row.addWidget(self._fp_tex_zoom_spin)
         tex_gl.addLayout(tex_zoom_row)
 
         # Rotation
-        tex_gl.addWidget(QLabel("Rotation:"))
         tex_rot_row = QHBoxLayout()
+        tex_rot_row.addWidget(QLabel("Rotation:"))
         self._fp_tex_rotation_slider = QSlider(Qt.Orientation.Horizontal)
         self._fp_tex_rotation_slider.setRange(0, 359)
         self._fp_tex_rotation_slider.setValue(int(tool.texture_rotation))
+        self._fp_tex_rotation_slider.setToolTip("Rotate the path texture (0\u00b0 \u2013 359\u00b0)")
         self._fp_tex_rotation_slider.valueChanged.connect(self._on_fp_tex_rot_slider)
         tex_rot_row.addWidget(self._fp_tex_rotation_slider, stretch=1)
         self._fp_tex_rotation_spin = QSpinBox()
@@ -347,6 +384,7 @@ class FreeformPathOptions:
         self._fp_tex_rotation_spin.setWrapping(True)
         self._fp_tex_rotation_spin.setValue(int(tool.texture_rotation))
         self._fp_tex_rotation_spin.setFixedWidth(60)
+        self._fp_tex_rotation_spin.setToolTip("Rotate the path texture (0\u00b0 \u2013 359\u00b0)")
         self._fp_tex_rotation_spin.valueChanged.connect(self._on_fp_tex_rot_spin)
         tex_rot_row.addWidget(self._fp_tex_rotation_spin)
         tex_gl.addLayout(tex_rot_row)
@@ -360,6 +398,7 @@ class FreeformPathOptions:
             btn.setCheckable(True)
             btn.setFixedWidth(32)
             btn.setChecked(deg == int(tool.texture_rotation))
+            btn.setToolTip(f"Set texture rotation to {deg}°")
             btn.clicked.connect(lambda _, d=deg: self._on_tex_rot_preset(d))
             tex_rot_btn_row.addWidget(btn)
             self._fp_tex_rot_buttons.append(btn)
@@ -371,11 +410,12 @@ class FreeformPathOptions:
         main_gl.addWidget(self._fp_texture_group)
 
         # Width
-        main_gl.addWidget(QLabel("Width:"))
         width_row = QHBoxLayout()
+        width_row.addWidget(QLabel("Width:"))
         self._fp_width_slider = QSlider(Qt.Orientation.Horizontal)
         self._fp_width_slider.setRange(1, 200)  # 0.5-100.0 in 0.5 steps
         self._fp_width_slider.setValue(int(tool.width * 2))
+        self._fp_width_slider.setToolTip("Path line width in mm (0.5 – 100.0)")
         self._fp_width_slider.valueChanged.connect(self._on_fp_width_slider)
         width_row.addWidget(self._fp_width_slider, stretch=1)
         self._fp_width_spin = QDoubleSpinBox()
@@ -383,16 +423,20 @@ class FreeformPathOptions:
         self._fp_width_spin.setSingleStep(0.5)
         self._fp_width_spin.setValue(tool.width)
         self._fp_width_spin.setFixedWidth(65)
+        self._fp_width_spin.setToolTip("Path line width in mm (0.5 – 100.0)")
         self._fp_width_spin.valueChanged.connect(self._on_fp_width_spin)
         width_row.addWidget(self._fp_width_spin)
         main_gl.addLayout(width_row)
 
         # Smoothness
-        main_gl.addWidget(QLabel("Smoothness:"))
         sm_row = QHBoxLayout()
+        sm_row.addWidget(QLabel("Smoothness:"))
         self._fp_smoothness_slider = QSlider(Qt.Orientation.Horizontal)
         self._fp_smoothness_slider.setRange(0, 100)
         self._fp_smoothness_slider.setValue(int(tool.smoothness * 100))
+        self._fp_smoothness_slider.setToolTip(
+            "Douglas-Peucker simplification strength; higher = smoother but less precise (0.0 – 1.0)"
+        )
         self._fp_smoothness_slider.valueChanged.connect(self._on_smoothness_slider)
         sm_row.addWidget(self._fp_smoothness_slider, stretch=1)
         self._fp_smoothness_spin = QDoubleSpinBox()
@@ -401,16 +445,20 @@ class FreeformPathOptions:
         self._fp_smoothness_spin.setDecimals(2)
         self._fp_smoothness_spin.setValue(tool.smoothness)
         self._fp_smoothness_spin.setFixedWidth(65)
+        self._fp_smoothness_spin.setToolTip(
+            "Douglas-Peucker simplification strength; higher = smoother but less precise (0.0 – 1.0)"
+        )
         self._fp_smoothness_spin.valueChanged.connect(self._on_smoothness_spin)
         sm_row.addWidget(self._fp_smoothness_spin)
         main_gl.addLayout(sm_row)
 
         # Opacity
-        main_gl.addWidget(QLabel("Opacity:"))
         opacity_row = QHBoxLayout()
+        opacity_row.addWidget(QLabel("Opacity:"))
         self._fp_opacity_slider = QSlider(Qt.Orientation.Horizontal)
         self._fp_opacity_slider.setRange(0, 100)
         self._fp_opacity_slider.setValue(round(tool.opacity * 100))
+        self._fp_opacity_slider.setToolTip("Path opacity (0 – 100%)")
         self._fp_opacity_slider.valueChanged.connect(self._on_opacity_slider)
         opacity_row.addWidget(self._fp_opacity_slider, stretch=1)
         self._fp_opacity_spin = QSpinBox()
@@ -418,9 +466,31 @@ class FreeformPathOptions:
         self._fp_opacity_spin.setSuffix("%")
         self._fp_opacity_spin.setValue(round(tool.opacity * 100))
         self._fp_opacity_spin.setFixedWidth(60)
+        self._fp_opacity_spin.setToolTip("Path opacity (0 – 100%)")
         self._fp_opacity_spin.valueChanged.connect(self._on_opacity_spin)
         opacity_row.addWidget(self._fp_opacity_spin)
         main_gl.addLayout(opacity_row)
+
+        # Hardness (soft outer edge)
+        hardness_row = QHBoxLayout()
+        hardness_row.addWidget(QLabel("Hardness:"))
+        self._fp_hardness_slider = QSlider(Qt.Orientation.Horizontal)
+        self._fp_hardness_slider.setRange(0, 100)
+        self._fp_hardness_slider.setValue(round(float(getattr(tool, "hardness", 1.0)) * 100))
+        self._fp_hardness_slider.setToolTip(
+            "Freeform path outer-edge hardness — 100% = crisp, lower = feathered halo."
+        )
+        self._fp_hardness_slider.valueChanged.connect(self._on_fp_hardness_slider)
+        hardness_row.addWidget(self._fp_hardness_slider, stretch=1)
+        self._fp_hardness_spin = QSpinBox()
+        self._fp_hardness_spin.setRange(0, 100)
+        self._fp_hardness_spin.setSuffix("%")
+        self._fp_hardness_spin.setValue(round(float(getattr(tool, "hardness", 1.0)) * 100))
+        self._fp_hardness_spin.setFixedWidth(60)
+        self._fp_hardness_spin.setToolTip("Path outer-edge hardness (0 = soft, 100 = crisp)")
+        self._fp_hardness_spin.valueChanged.connect(self._on_fp_hardness_spin)
+        hardness_row.addWidget(self._fp_hardness_spin)
+        main_gl.addLayout(hardness_row)
 
         self._fp_draw_bottom_cb = QCheckBox("Draw on Bottom")
         self._fp_draw_bottom_cb.setToolTip(
@@ -430,6 +500,19 @@ class FreeformPathOptions:
         self._fp_draw_bottom_cb.toggled.connect(self._on_draw_bottom_toggled)
         main_gl.addWidget(self._fp_draw_bottom_cb)
 
+        self._fp_snap_cb = QCheckBox("Snap to endpoints")
+        self._fp_snap_cb.setToolTip(
+            "When enabled, a newly drawn stroke whose endpoint lands within "
+            "12 screen-pixels of an existing path endpoint is merged into "
+            "that path — useful for long paths drawn in multiple strokes.\n"
+            "The existing path keeps its style.\n"
+            "Hold Ctrl while releasing the mouse to invert this setting "
+            "for a single stroke."
+        )
+        self._fp_snap_cb.setChecked(bool(getattr(tool, "snap_to_endpoints", True)))
+        self._fp_snap_cb.toggled.connect(self._on_fp_snap_toggled)
+        main_gl.addWidget(self._fp_snap_cb)
+
         # Type
         lt_row = QHBoxLayout()
         lt_row.addWidget(QLabel("Type:"))
@@ -438,9 +521,9 @@ class FreeformPathOptions:
         self._fp_line_type_combo.setCurrentText(
             _LINE_TYPE_REVERSE.get(tool.line_type, "Solid")
         )
+        self._fp_line_type_combo.setToolTip("Choose the line style: Solid, Dashed, or Dotted")
         self._fp_line_type_combo.currentTextChanged.connect(self._on_line_type_changed)
-        lt_row.addWidget(self._fp_line_type_combo)
-        lt_row.addStretch()
+        lt_row.addWidget(self._fp_line_type_combo, stretch=1)
         main_gl.addLayout(lt_row)
 
         # Dash length / gap / cap controls
@@ -448,11 +531,12 @@ class FreeformPathOptions:
         dash_c_layout = QVBoxLayout(self._fp_dash_container)
         dash_c_layout.setContentsMargins(0, 0, 0, 0)
 
-        dash_c_layout.addWidget(QLabel("Dash:"))
         dash_row = QHBoxLayout()
+        dash_row.addWidget(QLabel("Dash:"))
         self._fp_dash_slider = QSlider(Qt.Orientation.Horizontal)
         self._fp_dash_slider.setRange(1, 300)  # 0.1-30.0 in 0.1 steps
         self._fp_dash_slider.setValue(max(1, round(tool.dash_length * 10)))
+        self._fp_dash_slider.setToolTip("Dash element length in mm (0.1 – 30.0)")
         self._fp_dash_slider.valueChanged.connect(self._on_fp_dash_slider)
         dash_row.addWidget(self._fp_dash_slider, stretch=1)
         self._fp_dash_spin = QDoubleSpinBox()
@@ -461,15 +545,17 @@ class FreeformPathOptions:
         self._fp_dash_spin.setDecimals(1)
         self._fp_dash_spin.setValue(tool.dash_length)
         self._fp_dash_spin.setFixedWidth(60)
+        self._fp_dash_spin.setToolTip("Dash element length in mm (0.1 – 30.0)")
         self._fp_dash_spin.valueChanged.connect(self._on_fp_dash_spin)
         dash_row.addWidget(self._fp_dash_spin)
         dash_c_layout.addLayout(dash_row)
 
-        dash_c_layout.addWidget(QLabel("Gap:"))
         gap_row = QHBoxLayout()
+        gap_row.addWidget(QLabel("Gap:"))
         self._fp_gap_slider = QSlider(Qt.Orientation.Horizontal)
         self._fp_gap_slider.setRange(1, 300)  # 0.1-30.0 in 0.1 steps
         self._fp_gap_slider.setValue(max(1, round(tool.gap_length * 10)))
+        self._fp_gap_slider.setToolTip("Gap between dash elements in mm (0.1 – 30.0)")
         self._fp_gap_slider.valueChanged.connect(self._on_fp_gap_slider)
         gap_row.addWidget(self._fp_gap_slider, stretch=1)
         self._fp_gap_spin = QDoubleSpinBox()
@@ -478,6 +564,7 @@ class FreeformPathOptions:
         self._fp_gap_spin.setDecimals(1)
         self._fp_gap_spin.setValue(tool.gap_length)
         self._fp_gap_spin.setFixedWidth(60)
+        self._fp_gap_spin.setToolTip("Gap between dash elements in mm (0.1 – 30.0)")
         self._fp_gap_spin.valueChanged.connect(self._on_fp_gap_spin)
         gap_row.addWidget(self._fp_gap_spin)
         dash_c_layout.addLayout(gap_row)
@@ -489,9 +576,9 @@ class FreeformPathOptions:
         self._fp_cap_combo.setCurrentText(
             _CAP_REVERSE.get(tool.dash_cap, "Flat")
         )
+        self._fp_cap_combo.setToolTip("Cap style for dash endpoints: Flat, Round, or Square")
         self._fp_cap_combo.currentTextChanged.connect(self._on_cap_changed)
-        cap_row.addWidget(self._fp_cap_combo)
-        cap_row.addStretch()
+        cap_row.addWidget(self._fp_cap_combo, stretch=1)
         dash_c_layout.addLayout(cap_row)
 
         self._fp_dash_container.setEnabled(tool.line_type != "solid")
@@ -502,28 +589,62 @@ class FreeformPathOptions:
         bg_group = QGroupBox("Background Path")
         bg_gl = QVBoxLayout(bg_group)
         bg_gl.setContentsMargins(6, 4, 6, 4)
+        bg_gl.setSpacing(4)
 
         self._fp_bg_cb = QCheckBox("Enable Background Path")
+        self._fp_bg_cb.setToolTip("Draw a wider background stroke beneath the main path for a bordered look")
         self._fp_bg_cb.setChecked(tool.bg_enabled)
         self._fp_bg_cb.toggled.connect(self._on_bg_toggled)
         bg_gl.addWidget(self._fp_bg_cb)
 
+        # Number-of-paths dropdown: 1 (only bg1) or 2 (bg1 + bg2 beneath).
+        # Only selectable when the Enable Background Path checkbox is on.
+        num_row = QHBoxLayout()
+        num_row.addWidget(QLabel("Number of Paths:"))
+        self._fp_num_bg_combo = QComboBox()
+        self._fp_num_bg_combo.addItems(["1", "2", "3"])
+        if tool.bg3_enabled:
+            self._fp_num_bg_combo.setCurrentText("3")
+        elif tool.bg2_enabled:
+            self._fp_num_bg_combo.setCurrentText("2")
+        else:
+            self._fp_num_bg_combo.setCurrentText("1")
+        self._fp_num_bg_combo.setToolTip(
+            "Number of background path layers below the main path.\n"
+            "1 = single background. 2 = adds a second background path "
+            "underneath the first (bg2). 3 = adds a third background path "
+            "underneath bg2 (bg3), useful for triple-rim borders."
+        )
+        self._fp_num_bg_combo.setEnabled(tool.bg_enabled)
+        self._fp_num_bg_combo.currentTextChanged.connect(
+            self._on_fp_num_bg_changed,
+        )
+        num_row.addWidget(self._fp_num_bg_combo, stretch=1)
+        bg_gl.addLayout(num_row)
+
         self._fp_bg_container = QWidget()
         bg_c_layout = QVBoxLayout(self._fp_bg_container)
         bg_c_layout.setContentsMargins(0, 0, 0, 0)
+
+        bg1_hdr = QLabel("<b>Background Path 1</b>")
+        bg1_hdr.setToolTip("Primary background stroke drawn beneath the main path.")
+        bg_c_layout.addWidget(bg1_hdr)
 
         # BG Paint Mode toggle (Color | Texture)
         is_bg_texture = bool(tool.bg_texture_id)
         bg_pm_group = QGroupBox("Paint Mode")
         bg_pm_gl = QVBoxLayout(bg_pm_group)
         bg_pm_gl.setContentsMargins(6, 4, 6, 4)
+        bg_pm_gl.setSpacing(4)
         bg_pm_btn_layout = QHBoxLayout()
         bg_pm_color_btn = QPushButton("Color")
         bg_pm_color_btn.setCheckable(True)
         bg_pm_color_btn.setChecked(not is_bg_texture)
+        bg_pm_color_btn.setToolTip("Paint the background path with a solid color")
         bg_pm_texture_btn = QPushButton("Texture")
         bg_pm_texture_btn.setCheckable(True)
         bg_pm_texture_btn.setChecked(is_bg_texture)
+        bg_pm_texture_btn.setToolTip("Paint the background path with a texture image")
         self._fp_bg_paint_mode_group = QButtonGroup(widget)
         self._fp_bg_paint_mode_group.setExclusive(True)
         self._fp_bg_paint_mode_group.addButton(bg_pm_color_btn, 0)
@@ -531,7 +652,6 @@ class FreeformPathOptions:
         self._fp_bg_paint_mode_group.idToggled.connect(self._on_bg_paint_mode_changed)
         bg_pm_btn_layout.addWidget(bg_pm_color_btn)
         bg_pm_btn_layout.addWidget(bg_pm_texture_btn)
-        bg_pm_btn_layout.addStretch()
         bg_pm_gl.addLayout(bg_pm_btn_layout)
         bg_c_layout.addWidget(bg_pm_group)
 
@@ -539,11 +659,13 @@ class FreeformPathOptions:
         self._fp_bg_color_section = QGroupBox("Color")
         bg_color_sec_layout = QVBoxLayout(self._fp_bg_color_section)
         bg_color_sec_layout.setContentsMargins(6, 4, 6, 4)
+        bg_color_sec_layout.setSpacing(4)
 
         bg_color_row = QHBoxLayout()
         bg_color_row.addWidget(QLabel("Color:"))
         self._fp_bg_color_btn = QPushButton()
         self._fp_bg_color_btn.setFixedSize(40, 25)
+        self._fp_bg_color_btn.setToolTip("Click to pick the background path color")
         update_color_btn(self._fp_bg_color_btn, QColor(tool.bg_color))
         self._fp_bg_color_btn.clicked.connect(self._on_bg_color_pick)
         bg_color_row.addWidget(self._fp_bg_color_btn)
@@ -568,11 +690,13 @@ class FreeformPathOptions:
         self._fp_bg_texture_section = QGroupBox("Texture")
         bg_tex_sec_layout = QVBoxLayout(self._fp_bg_texture_section)
         bg_tex_sec_layout.setContentsMargins(6, 4, 6, 4)
+        bg_tex_sec_layout.setSpacing(4)
 
         bg_tex_game_row = QHBoxLayout()
         bg_tex_game_row.addWidget(QLabel("Game:"))
         self._fp_bg_tex_game_combo = QComboBox()
         self._fp_bg_tex_game_combo.setMinimumWidth(80)
+        self._fp_bg_tex_game_combo.setToolTip("Filter background textures by game")
         self._fp_bg_tex_game_combo.currentTextChanged.connect(self._on_bg_tex_filter_changed)
         bg_tex_game_row.addWidget(self._fp_bg_tex_game_combo, stretch=1)
         bg_tex_sec_layout.addLayout(bg_tex_game_row)
@@ -581,6 +705,7 @@ class FreeformPathOptions:
         bg_tex_cat_row.addWidget(QLabel("Category:"))
         self._fp_bg_tex_category_combo = QComboBox()
         self._fp_bg_tex_category_combo.setMinimumWidth(80)
+        self._fp_bg_tex_category_combo.setToolTip("Filter background textures by category")
         self._fp_bg_tex_category_combo.currentTextChanged.connect(self._on_bg_tex_filter_changed)
         bg_tex_cat_row.addWidget(self._fp_bg_tex_category_combo, stretch=1)
         bg_tex_sec_layout.addLayout(bg_tex_cat_row)
@@ -589,14 +714,14 @@ class FreeformPathOptions:
         bg_tex_search_row.addWidget(QLabel("Search:"))
         self._fp_bg_tex_search_edit = QLineEdit()
         self._fp_bg_tex_search_edit.setPlaceholderText("Filter by name...")
+        self._fp_bg_tex_search_edit.setToolTip("Search background textures by display name")
         self._fp_bg_tex_search_edit.textChanged.connect(self._on_bg_tex_filter_changed)
         bg_tex_search_row.addWidget(self._fp_bg_tex_search_edit, stretch=1)
         bg_tex_sec_layout.addLayout(bg_tex_search_row)
 
         self._fp_bg_tex_scroll = QScrollArea()
         self._fp_bg_tex_scroll.setWidgetResizable(True)
-        self._fp_bg_tex_scroll.setMinimumHeight(80)
-        self._fp_bg_tex_scroll.setMaximumHeight(200)
+        self._fp_bg_tex_scroll.setFixedHeight(210)
         bg_tex_grid_container = QWidget()
         self._fp_bg_tex_grid_layout = QGridLayout(bg_tex_grid_container)
         self._fp_bg_tex_grid_layout.setSpacing(4)
@@ -606,9 +731,11 @@ class FreeformPathOptions:
 
         bg_tex_btn_row = QHBoxLayout()
         bg_tex_mgr_btn = QPushButton("Manager...")
+        bg_tex_mgr_btn.setToolTip("Open the texture manager to import or remove textures")
         bg_tex_mgr_btn.clicked.connect(self._on_open_texture_manager)
         bg_tex_btn_row.addWidget(bg_tex_mgr_btn)
         self._fp_bg_tex_expand_btn = QPushButton("Expand")
+        self._fp_bg_tex_expand_btn.setToolTip("Show all background textures in expanded sidebar")
         self._fp_bg_tex_expand_btn.setCheckable(True)
         self._fp_bg_tex_expand_btn.clicked.connect(self._on_toggle_bg_texture_sidebar)
         bg_tex_btn_row.addWidget(self._fp_bg_tex_expand_btn)
@@ -619,11 +746,12 @@ class FreeformPathOptions:
         bg_tex_sep.setFrameShadow(QFrame.Shadow.Sunken)
         bg_tex_sec_layout.addWidget(bg_tex_sep)
 
-        bg_tex_sec_layout.addWidget(QLabel("Zoom:"))
         bg_tex_zoom_row = QHBoxLayout()
+        bg_tex_zoom_row.addWidget(QLabel("Zoom:"))
         self._fp_bg_tex_zoom_slider = QSlider(Qt.Orientation.Horizontal)
         self._fp_bg_tex_zoom_slider.setRange(1, 100)
         self._fp_bg_tex_zoom_slider.setValue(int(tool.bg_texture_zoom * 10))
+        self._fp_bg_tex_zoom_slider.setToolTip("Scale the background path texture (0.1x – 10.0x)")
         self._fp_bg_tex_zoom_slider.valueChanged.connect(self._on_fp_bg_tex_zoom_slider)
         bg_tex_zoom_row.addWidget(self._fp_bg_tex_zoom_slider, stretch=1)
         self._fp_bg_tex_zoom_spin = QDoubleSpinBox()
@@ -633,15 +761,17 @@ class FreeformPathOptions:
         self._fp_bg_tex_zoom_spin.setSuffix("x")
         self._fp_bg_tex_zoom_spin.setValue(tool.bg_texture_zoom)
         self._fp_bg_tex_zoom_spin.setFixedWidth(70)
+        self._fp_bg_tex_zoom_spin.setToolTip("Scale the background path texture (0.1x – 10.0x)")
         self._fp_bg_tex_zoom_spin.valueChanged.connect(self._on_fp_bg_tex_zoom_spin)
         bg_tex_zoom_row.addWidget(self._fp_bg_tex_zoom_spin)
         bg_tex_sec_layout.addLayout(bg_tex_zoom_row)
 
-        bg_tex_sec_layout.addWidget(QLabel("Rotation:"))
         bg_tex_rot_row = QHBoxLayout()
+        bg_tex_rot_row.addWidget(QLabel("Rotation:"))
         self._fp_bg_tex_rotation_slider = QSlider(Qt.Orientation.Horizontal)
         self._fp_bg_tex_rotation_slider.setRange(0, 359)
         self._fp_bg_tex_rotation_slider.setValue(int(tool.bg_texture_rotation))
+        self._fp_bg_tex_rotation_slider.setToolTip("Rotate the background path texture (0\u00b0 \u2013 359\u00b0)")
         self._fp_bg_tex_rotation_slider.valueChanged.connect(self._on_fp_bg_tex_rot_slider)
         bg_tex_rot_row.addWidget(self._fp_bg_tex_rotation_slider, stretch=1)
         self._fp_bg_tex_rotation_spin = QSpinBox()
@@ -650,6 +780,7 @@ class FreeformPathOptions:
         self._fp_bg_tex_rotation_spin.setWrapping(True)
         self._fp_bg_tex_rotation_spin.setValue(int(tool.bg_texture_rotation))
         self._fp_bg_tex_rotation_spin.setFixedWidth(60)
+        self._fp_bg_tex_rotation_spin.setToolTip("Rotate the background path texture (0\u00b0 \u2013 359\u00b0)")
         self._fp_bg_tex_rotation_spin.valueChanged.connect(self._on_fp_bg_tex_rot_spin)
         bg_tex_rot_row.addWidget(self._fp_bg_tex_rotation_spin)
         bg_tex_sec_layout.addLayout(bg_tex_rot_row)
@@ -662,6 +793,7 @@ class FreeformPathOptions:
             btn.setCheckable(True)
             btn.setFixedWidth(32)
             btn.setChecked(deg == int(tool.bg_texture_rotation))
+            btn.setToolTip(f"Set background texture rotation to {deg}°")
             btn.clicked.connect(lambda _, d=deg: self._on_bg_tex_rot_preset(d))
             bg_tex_rot_btn_row.addWidget(btn)
             self._fp_bg_tex_rot_buttons.append(btn)
@@ -672,18 +804,20 @@ class FreeformPathOptions:
         self._fp_bg_texture_section.setVisible(is_bg_texture)
 
         # BG Width
-        bg_c_layout.addWidget(QLabel("Width:"))
         self._fp_bg_width_slider = QSlider(Qt.Orientation.Horizontal)
         self._fp_bg_width_slider.setRange(1, 200)
         self._fp_bg_width_slider.setValue(int(tool.bg_width * 2))
+        self._fp_bg_width_slider.setToolTip("Background path width in mm (0.5 – 100.0)")
         self._fp_bg_width_slider.valueChanged.connect(self._on_fp_bg_width_slider)
         bg_w_row = QHBoxLayout()
+        bg_w_row.addWidget(QLabel("Width:"))
         bg_w_row.addWidget(self._fp_bg_width_slider, stretch=1)
         self._fp_bg_width_spin = QDoubleSpinBox()
         self._fp_bg_width_spin.setRange(0.5, 100.0)
         self._fp_bg_width_spin.setSingleStep(0.5)
         self._fp_bg_width_spin.setValue(tool.bg_width)
         self._fp_bg_width_spin.setFixedWidth(65)
+        self._fp_bg_width_spin.setToolTip("Background path width in mm (0.5 – 100.0)")
         self._fp_bg_width_spin.valueChanged.connect(self._on_fp_bg_width_spin)
         bg_w_row.addWidget(self._fp_bg_width_spin)
         bg_c_layout.addLayout(bg_w_row)
@@ -696,11 +830,11 @@ class FreeformPathOptions:
         self._fp_bg_line_type_combo.setCurrentText(
             _LINE_TYPE_REVERSE.get(tool.bg_line_type, "Solid")
         )
+        self._fp_bg_line_type_combo.setToolTip("Choose the background line style: Solid, Dashed, or Dotted")
         self._fp_bg_line_type_combo.currentTextChanged.connect(
             self._on_bg_line_type_changed
         )
-        bg_lt_row.addWidget(self._fp_bg_line_type_combo)
-        bg_lt_row.addStretch()
+        bg_lt_row.addWidget(self._fp_bg_line_type_combo, stretch=1)
         bg_c_layout.addLayout(bg_lt_row)
 
         # BG Dash/Gap
@@ -708,11 +842,12 @@ class FreeformPathOptions:
         bg_dash_c_layout = QVBoxLayout(self._fp_bg_dash_container)
         bg_dash_c_layout.setContentsMargins(0, 0, 0, 0)
 
-        bg_dash_c_layout.addWidget(QLabel("Dash:"))
         bg_dash_row = QHBoxLayout()
+        bg_dash_row.addWidget(QLabel("Dash:"))
         self._fp_bg_dash_slider = QSlider(Qt.Orientation.Horizontal)
         self._fp_bg_dash_slider.setRange(1, 300)  # 0.1-30.0 in 0.1 steps
         self._fp_bg_dash_slider.setValue(max(1, round(tool.bg_dash_length * 10)))
+        self._fp_bg_dash_slider.setToolTip("Background dash element length in mm (0.1 – 30.0)")
         self._fp_bg_dash_slider.valueChanged.connect(self._on_fp_bg_dash_slider)
         bg_dash_row.addWidget(self._fp_bg_dash_slider, stretch=1)
         self._fp_bg_dash_spin = QDoubleSpinBox()
@@ -721,15 +856,17 @@ class FreeformPathOptions:
         self._fp_bg_dash_spin.setDecimals(1)
         self._fp_bg_dash_spin.setValue(tool.bg_dash_length)
         self._fp_bg_dash_spin.setFixedWidth(60)
+        self._fp_bg_dash_spin.setToolTip("Background dash element length in mm (0.1 – 30.0)")
         self._fp_bg_dash_spin.valueChanged.connect(self._on_fp_bg_dash_spin)
         bg_dash_row.addWidget(self._fp_bg_dash_spin)
         bg_dash_c_layout.addLayout(bg_dash_row)
 
-        bg_dash_c_layout.addWidget(QLabel("Gap:"))
         bg_gap_row = QHBoxLayout()
+        bg_gap_row.addWidget(QLabel("Gap:"))
         self._fp_bg_gap_slider = QSlider(Qt.Orientation.Horizontal)
         self._fp_bg_gap_slider.setRange(1, 300)  # 0.1-30.0 in 0.1 steps
         self._fp_bg_gap_slider.setValue(max(1, round(tool.bg_gap_length * 10)))
+        self._fp_bg_gap_slider.setToolTip("Gap between background dash elements in mm (0.1 – 30.0)")
         self._fp_bg_gap_slider.valueChanged.connect(self._on_fp_bg_gap_slider)
         bg_gap_row.addWidget(self._fp_bg_gap_slider, stretch=1)
         self._fp_bg_gap_spin = QDoubleSpinBox()
@@ -738,6 +875,7 @@ class FreeformPathOptions:
         self._fp_bg_gap_spin.setDecimals(1)
         self._fp_bg_gap_spin.setValue(tool.bg_gap_length)
         self._fp_bg_gap_spin.setFixedWidth(60)
+        self._fp_bg_gap_spin.setToolTip("Gap between background dash elements in mm (0.1 – 30.0)")
         self._fp_bg_gap_spin.valueChanged.connect(self._on_fp_bg_gap_spin)
         bg_gap_row.addWidget(self._fp_bg_gap_spin)
         bg_dash_c_layout.addLayout(bg_gap_row)
@@ -747,20 +885,21 @@ class FreeformPathOptions:
         self._fp_bg_cap_combo = QComboBox()
         self._fp_bg_cap_combo.addItems(_CAP_TYPES)
         self._fp_bg_cap_combo.setCurrentText(_CAP_REVERSE.get(tool.bg_dash_cap, "Flat"))
+        self._fp_bg_cap_combo.setToolTip("Cap style for background dash endpoints: Flat, Round, or Square")
         self._fp_bg_cap_combo.currentTextChanged.connect(self._on_bg_cap_changed)
-        bg_cap_row.addWidget(self._fp_bg_cap_combo)
-        bg_cap_row.addStretch()
+        bg_cap_row.addWidget(self._fp_bg_cap_combo, stretch=1)
         bg_dash_c_layout.addLayout(bg_cap_row)
 
         self._fp_bg_dash_container.setEnabled(tool.bg_line_type != "solid")
         bg_c_layout.addWidget(self._fp_bg_dash_container)
 
         # BG Opacity
-        bg_c_layout.addWidget(QLabel("Opacity:"))
         bg_opacity_row = QHBoxLayout()
+        bg_opacity_row.addWidget(QLabel("Opacity:"))
         self._fp_bg_opacity_slider = QSlider(Qt.Orientation.Horizontal)
         self._fp_bg_opacity_slider.setRange(0, 100)
         self._fp_bg_opacity_slider.setValue(round(tool.bg_opacity * 100))
+        self._fp_bg_opacity_slider.setToolTip("Background path opacity (0 – 100%)")
         self._fp_bg_opacity_slider.valueChanged.connect(self._on_fp_bg_opacity_slider)
         bg_opacity_row.addWidget(self._fp_bg_opacity_slider, stretch=1)
         self._fp_bg_opacity_spin = QSpinBox()
@@ -768,12 +907,60 @@ class FreeformPathOptions:
         self._fp_bg_opacity_spin.setSuffix("%")
         self._fp_bg_opacity_spin.setValue(round(tool.bg_opacity * 100))
         self._fp_bg_opacity_spin.setFixedWidth(60)
+        self._fp_bg_opacity_spin.setToolTip("Background path opacity (0 – 100%)")
         self._fp_bg_opacity_spin.valueChanged.connect(self._on_fp_bg_opacity_spin)
         bg_opacity_row.addWidget(self._fp_bg_opacity_spin)
         bg_c_layout.addLayout(bg_opacity_row)
 
+        # BG Hardness — directly below Opacity.
+        bg_hardness_row = QHBoxLayout()
+        bg_hardness_row.addWidget(QLabel("Hardness:"))
+        self._fp_bg_hardness_slider = QSlider(Qt.Orientation.Horizontal)
+        self._fp_bg_hardness_slider.setRange(0, 100)
+        self._fp_bg_hardness_slider.setValue(round(float(getattr(tool, "bg_hardness", 1.0)) * 100))
+        self._fp_bg_hardness_slider.setToolTip(
+            "Background path outer-edge hardness — 100% = crisp, lower = feathered halo."
+        )
+        self._fp_bg_hardness_slider.valueChanged.connect(self._on_fp_bg_hardness_slider)
+        bg_hardness_row.addWidget(self._fp_bg_hardness_slider, stretch=1)
+        self._fp_bg_hardness_spin = QSpinBox()
+        self._fp_bg_hardness_spin.setRange(0, 100)
+        self._fp_bg_hardness_spin.setSuffix("%")
+        self._fp_bg_hardness_spin.setValue(round(float(getattr(tool, "bg_hardness", 1.0)) * 100))
+        self._fp_bg_hardness_spin.setFixedWidth(60)
+        self._fp_bg_hardness_spin.setToolTip("Background path outer-edge hardness")
+        self._fp_bg_hardness_spin.valueChanged.connect(self._on_fp_bg_hardness_spin)
+        bg_hardness_row.addWidget(self._fp_bg_hardness_spin)
+        bg_c_layout.addLayout(bg_hardness_row)
+
+        # Render-as-ring toggle: draws bg as a ring (bg stroke minus fg
+        # stroke) so a semi-transparent main line does not reveal the bg
+        # color underneath.
+        self._fp_bg_as_ring_cb = QCheckBox("Render as Ring")
+        self._fp_bg_as_ring_cb.setChecked(bool(getattr(tool, "bg_as_ring", False)))
+        self._fp_bg_as_ring_cb.setToolTip(
+            "When enabled, the background is drawn as a ring — the main line's\n"
+            "footprint is subtracted from the bg stroke so a semi-transparent\n"
+            "main line does not reveal the bg color underneath.\n"
+            "Solid lines only (no dashes / textures)."
+        )
+        self._fp_bg_as_ring_cb.toggled.connect(self._on_fp_bg_as_ring_toggled)
+        bg_c_layout.addWidget(self._fp_bg_as_ring_cb)
+
         self._fp_bg_container.setEnabled(tool.bg_enabled)
         bg_gl.addWidget(self._fp_bg_container)
+
+        # --- BG2: second background path (visible when "Number of Paths" >= 2
+        # AND the parent "Enable Background Path" checkbox is on).
+        self._fp_bg2_container = self._build_fp_bg2_widgets(widget, tool)
+        bg_gl.addWidget(self._fp_bg2_container)
+        self._fp_bg2_container.setVisible(tool.bg_enabled and tool.bg2_enabled)
+
+        # --- BG3: third background path (visible when "Number of Paths" = 3
+        # AND the parent "Enable Background Path" checkbox is on).
+        self._fp_bg3_container = self._build_fp_bg3_widgets(widget, tool)
+        bg_gl.addWidget(self._fp_bg3_container)
+        self._fp_bg3_container.setVisible(tool.bg_enabled and tool.bg3_enabled)
 
         layout.addWidget(bg_group)
 
@@ -795,9 +982,12 @@ class FreeformPathOptions:
         shadow_group = QGroupBox("Shadow")
         shadow_gl = QVBoxLayout(shadow_group)
         shadow_gl.setContentsMargins(6, 4, 6, 4)
+        shadow_gl.setSpacing(4)
+
+        layer = self._get_layer()
 
         self._shadow_cb = QCheckBox("Enable Shadow")
-        layer = self._get_layer()
+        self._shadow_cb.setToolTip("Add a drop shadow or inner shadow effect to the path layer")
         self._shadow_cb.setChecked(layer.shadow_enabled if layer else False)
         self._shadow_cb.toggled.connect(self._on_shadow_toggled)
         shadow_gl.addWidget(self._shadow_cb)
@@ -814,6 +1004,7 @@ class FreeformPathOptions:
         self._shadow_type_combo.setCurrentText(
             "Inner" if (layer and layer.shadow_type == "inner") else "Outer"
         )
+        self._shadow_type_combo.setToolTip("Outer: shadow falls outside; Inner: shadow falls inside the path")
         self._shadow_type_combo.currentTextChanged.connect(self._on_shadow_type)
         st_row.addWidget(self._shadow_type_combo, 1)
         sc_layout.addLayout(st_row)
@@ -823,6 +1014,7 @@ class FreeformPathOptions:
         sc_row.addWidget(QLabel("Color:"))
         self._shadow_color_btn = QPushButton()
         self._shadow_color_btn.setFixedSize(40, 25)
+        self._shadow_color_btn.setToolTip("Click to pick the shadow color")
         update_color_btn(self._shadow_color_btn, QColor(layer.shadow_color if layer else "#000000"))
         self._shadow_color_btn.clicked.connect(self._on_shadow_color)
         sc_row.addWidget(self._shadow_color_btn)
@@ -835,14 +1027,15 @@ class FreeformPathOptions:
         self._shadow_opacity_slider = QSlider(Qt.Orientation.Horizontal)
         self._shadow_opacity_slider.setRange(0, 100)
         self._shadow_opacity_slider.setValue(int((layer.shadow_opacity if layer else 0.5) * 100))
+        self._shadow_opacity_slider.setToolTip("Shadow opacity (0.0 – 1.0)")
         self._shadow_opacity_slider.valueChanged.connect(self._on_shadow_opacity_slider)
         so_row.addWidget(self._shadow_opacity_slider, 1)
-        self._shadow_opacity_spin = QDoubleSpinBox()
-        self._shadow_opacity_spin.setRange(0.0, 1.0)
-        self._shadow_opacity_spin.setSingleStep(0.05)
-        self._shadow_opacity_spin.setDecimals(2)
-        self._shadow_opacity_spin.setFixedWidth(60)
-        self._shadow_opacity_spin.setValue(layer.shadow_opacity if layer else 0.5)
+        self._shadow_opacity_spin = QSpinBox()
+        self._shadow_opacity_spin.setRange(0, 100)
+        self._shadow_opacity_spin.setSuffix("%")
+        self._shadow_opacity_spin.setFixedWidth(65)
+        self._shadow_opacity_spin.setValue(int(round((layer.shadow_opacity if layer else 0.5) * 100)))
+        self._shadow_opacity_spin.setToolTip("Shadow opacity (0 – 100%)")
         self._shadow_opacity_spin.valueChanged.connect(self._on_shadow_opacity_spin)
         so_row.addWidget(self._shadow_opacity_spin)
         sc_layout.addLayout(so_row)
@@ -853,6 +1046,7 @@ class FreeformPathOptions:
         self._shadow_angle_slider = QSlider(Qt.Orientation.Horizontal)
         self._shadow_angle_slider.setRange(0, 360)
         self._shadow_angle_slider.setValue(int(layer.shadow_angle if layer else 120))
+        self._shadow_angle_slider.setToolTip("Light source angle for the shadow (0° – 360°)")
         self._shadow_angle_slider.valueChanged.connect(self._on_shadow_angle_slider)
         sa_row.addWidget(self._shadow_angle_slider, 1)
         self._shadow_angle_spin = QSpinBox()
@@ -860,6 +1054,7 @@ class FreeformPathOptions:
         self._shadow_angle_spin.setSuffix("°")
         self._shadow_angle_spin.setFixedWidth(60)
         self._shadow_angle_spin.setValue(int(layer.shadow_angle if layer else 120))
+        self._shadow_angle_spin.setToolTip("Light source angle for the shadow (0° – 360°)")
         self._shadow_angle_spin.valueChanged.connect(self._on_shadow_angle_spin)
         sa_row.addWidget(self._shadow_angle_spin)
         sc_layout.addLayout(sa_row)
@@ -870,6 +1065,7 @@ class FreeformPathOptions:
         self._shadow_dist_slider = QSlider(Qt.Orientation.Horizontal)
         self._shadow_dist_slider.setRange(0, 50)
         self._shadow_dist_slider.setValue(int(layer.shadow_distance if layer else 5))
+        self._shadow_dist_slider.setToolTip("Shadow offset distance in px (0 – 50)")
         self._shadow_dist_slider.valueChanged.connect(self._on_shadow_dist_slider)
         sd_row.addWidget(self._shadow_dist_slider, 1)
         self._shadow_dist_spin = QDoubleSpinBox()
@@ -878,6 +1074,7 @@ class FreeformPathOptions:
         self._shadow_dist_spin.setDecimals(1)
         self._shadow_dist_spin.setFixedWidth(60)
         self._shadow_dist_spin.setValue(layer.shadow_distance if layer else 5.0)
+        self._shadow_dist_spin.setToolTip("Shadow offset distance in px (0 – 50)")
         self._shadow_dist_spin.valueChanged.connect(self._on_shadow_dist_spin)
         sd_row.addWidget(self._shadow_dist_spin)
         sc_layout.addLayout(sd_row)
@@ -888,6 +1085,7 @@ class FreeformPathOptions:
         self._shadow_spread_slider = QSlider(Qt.Orientation.Horizontal)
         self._shadow_spread_slider.setRange(0, 100)
         self._shadow_spread_slider.setValue(int(layer.shadow_spread if layer else 0))
+        self._shadow_spread_slider.setToolTip("Shadow spread: expands the shadow area before blur (0 – 100%)")
         self._shadow_spread_slider.valueChanged.connect(self._on_shadow_spread_slider)
         ssp_row.addWidget(self._shadow_spread_slider, 1)
         self._shadow_spread_spin = QSpinBox()
@@ -895,6 +1093,7 @@ class FreeformPathOptions:
         self._shadow_spread_spin.setSuffix("%")
         self._shadow_spread_spin.setFixedWidth(60)
         self._shadow_spread_spin.setValue(int(layer.shadow_spread if layer else 0))
+        self._shadow_spread_spin.setToolTip("Shadow spread: expands the shadow area before blur (0 – 100%)")
         self._shadow_spread_spin.valueChanged.connect(self._on_shadow_spread_spin)
         ssp_row.addWidget(self._shadow_spread_spin)
         sc_layout.addLayout(ssp_row)
@@ -905,6 +1104,7 @@ class FreeformPathOptions:
         self._shadow_size_slider = QSlider(Qt.Orientation.Horizontal)
         self._shadow_size_slider.setRange(0, 50)
         self._shadow_size_slider.setValue(int(layer.shadow_size if layer else 5))
+        self._shadow_size_slider.setToolTip("Shadow blur radius in px (0 – 50)")
         self._shadow_size_slider.valueChanged.connect(self._on_shadow_size_slider)
         ss_row.addWidget(self._shadow_size_slider, 1)
         self._shadow_size_spin = QDoubleSpinBox()
@@ -913,6 +1113,7 @@ class FreeformPathOptions:
         self._shadow_size_spin.setDecimals(1)
         self._shadow_size_spin.setFixedWidth(60)
         self._shadow_size_spin.setValue(layer.shadow_size if layer else 5.0)
+        self._shadow_size_spin.setToolTip("Shadow blur radius in px (0 – 50)")
         self._shadow_size_spin.valueChanged.connect(self._on_shadow_size_spin)
         ss_row.addWidget(self._shadow_size_spin)
         sc_layout.addLayout(ss_row)
@@ -921,7 +1122,62 @@ class FreeformPathOptions:
         self._shadow_container.setEnabled(layer.shadow_enabled if layer else False)
         layout.addWidget(shadow_group)
 
+        self._build_fp_bevel_group(layout)
+
+        # Keep Mode buttons in sync when tool toggles mode via V key
+        tool._mode_changed_cb = self._sync_mode_from_tool
+
         return widget
+
+    def _sync_mode_from_tool(self) -> None:
+        if not self._fp_tool:
+            return
+        btn_id = 1 if self._fp_tool.mode == "select" else 0
+        self._fp_mode_group.blockSignals(True)
+        btn = self._fp_mode_group.button(btn_id)
+        if btn:
+            btn.setChecked(True)
+        self._fp_mode_group.blockSignals(False)
+        self.dock._tool_manager.notify_cursor_changed()
+
+    def sync_paint_mode_ui(self) -> None:
+        """Defensive sync: force FG + BG Paint-Mode buttons and the
+        Color/Texture groups into a state consistent with the tool."""
+        if not self._fp_tool or not hasattr(self, "_fp_paint_mode_group"):
+            return
+        tool = self._fp_tool
+        is_tex = bool(getattr(tool, "texture_id", ""))
+        self._fp_paint_mode_group.blockSignals(True)
+        b = self._fp_paint_mode_group.button(1 if is_tex else 0)
+        if b:
+            b.setChecked(True)
+        self._fp_paint_mode_group.blockSignals(False)
+        if hasattr(self, "_fp_color_group"):
+            self._fp_color_group.setVisible(not is_tex)
+        if hasattr(self, "_fp_texture_group"):
+            self._fp_texture_group.setVisible(is_tex)
+        if hasattr(self, "_fp_bg_paint_mode_group"):
+            is_bg_tex = bool(getattr(tool, "bg_texture_id", ""))
+            self._fp_bg_paint_mode_group.blockSignals(True)
+            bb = self._fp_bg_paint_mode_group.button(1 if is_bg_tex else 0)
+            if bb:
+                bb.setChecked(True)
+            self._fp_bg_paint_mode_group.blockSignals(False)
+            if hasattr(self, "_fp_bg_color_section"):
+                self._fp_bg_color_section.setVisible(not is_bg_tex)
+            if hasattr(self, "_fp_bg_texture_section"):
+                self._fp_bg_texture_section.setVisible(is_bg_tex)
+        if hasattr(self, "_fp_bg3_paint_mode_group"):
+            is_bg3_tex = bool(getattr(tool, "bg3_texture_id", ""))
+            self._fp_bg3_paint_mode_group.blockSignals(True)
+            bb3 = self._fp_bg3_paint_mode_group.button(1 if is_bg3_tex else 0)
+            if bb3:
+                bb3.setChecked(True)
+            self._fp_bg3_paint_mode_group.blockSignals(False)
+            if hasattr(self, "_fp_bg3_color_section"):
+                self._fp_bg3_color_section.setVisible(not is_bg3_tex)
+            if hasattr(self, "_fp_bg3_texture_section"):
+                self._fp_bg3_texture_section.setVisible(is_bg3_tex)
 
     def close_sidebar(self) -> None:
         """Hide all freeform path sidebars and uncheck their expand buttons."""
@@ -946,6 +1202,13 @@ class FreeformPathOptions:
                 self._fp_bg_tex_expand_btn.setChecked(False)
         except RuntimeError:
             pass
+        if hasattr(self, "_fp_bg3_texture_sidebar") and self._fp_bg3_texture_sidebar:
+            self._fp_bg3_texture_sidebar.hide()
+        try:
+            if hasattr(self, "_fp_bg3_tex_expand_btn"):
+                self._fp_bg3_tex_expand_btn.setChecked(False)
+        except RuntimeError:
+            pass
 
     # --- Selection sync ---
 
@@ -953,11 +1216,28 @@ class FreeformPathOptions:
         if obj:
             self._sync_widgets_from_object(obj)
 
+    def refresh_ui_from_tool(self) -> None:
+        """Deep UI refresh called by the dock on tool-reactivation /
+        layer-change — resyncs widgets from the current selection."""
+        tool = self._fp_tool
+        if tool is None:
+            return
+        sel = getattr(tool, "_selected", None)
+        if sel is not None:
+            try:
+                self._sync_widgets_from_object(sel)
+            except Exception:
+                pass
+
     def _sync_widgets_from_object(self, obj) -> None:
         """Sync all widgets and tool properties from a selected FreeformPathObject."""
         tool = self._fp_tool
         if tool is None:
             return
+
+        # Safety-net: copy every dataclass field from obj → tool.
+        from app.panels.tool_options.helpers import copy_object_style_to_tool
+        copy_object_style_to_tool(obj, tool)
 
         # Update tool properties
         tool.smoothness = obj.smoothness
@@ -982,6 +1262,11 @@ class FreeformPathOptions:
         tool.bg_texture_rotation = obj.bg_texture_rotation
         tool.opacity = obj.opacity
         tool.bg_opacity = obj.bg_opacity
+        tool.bg2_opacity = float(getattr(obj, "bg2_opacity", 1.0))
+        tool.bg3_opacity = float(getattr(obj, "bg3_opacity", 1.0))
+        tool.bg_as_ring = bool(getattr(obj, "bg_as_ring", False))
+        tool.bg2_as_ring = bool(getattr(obj, "bg2_as_ring", False))
+        tool.bg3_as_ring = bool(getattr(obj, "bg3_as_ring", False))
 
         # Smoothness
         self._fp_smoothness_slider.blockSignals(True)
@@ -1157,6 +1442,277 @@ class FreeformPathOptions:
         self._fp_bg_opacity_spin.setValue(round(obj.bg_opacity * 100))
         self._fp_bg_opacity_spin.blockSignals(False)
 
+        # BG2 Opacity — was missing from the sync, which meant the BG2
+        # slider always reflected the TOOL value rather than the selected
+        # object's value.  When the user then dragged it, the EditPathCommand
+        # overwrote the per-object bg2_opacity each time a new object was
+        # selected → gave the impression one slider affected "all paths".
+        bg2_op = int(round(float(getattr(obj, "bg2_opacity", 1.0)) * 100))
+        if hasattr(self, "_fp_bg2_opacity_slider"):
+            self._fp_bg2_opacity_slider.blockSignals(True)
+            self._fp_bg2_opacity_slider.setValue(bg2_op)
+            self._fp_bg2_opacity_slider.blockSignals(False)
+        if hasattr(self, "_fp_bg2_opacity_spin"):
+            self._fp_bg2_opacity_spin.blockSignals(True)
+            self._fp_bg2_opacity_spin.setValue(bg2_op)
+            self._fp_bg2_opacity_spin.blockSignals(False)
+
+        # Ring toggles
+        if hasattr(self, "_fp_bg_as_ring_cb"):
+            self._fp_bg_as_ring_cb.blockSignals(True)
+            self._fp_bg_as_ring_cb.setChecked(bool(getattr(obj, "bg_as_ring", False)))
+            self._fp_bg_as_ring_cb.blockSignals(False)
+        if hasattr(self, "_fp_bg2_as_ring_cb"):
+            self._fp_bg2_as_ring_cb.blockSignals(True)
+            self._fp_bg2_as_ring_cb.setChecked(bool(getattr(obj, "bg2_as_ring", False)))
+            self._fp_bg2_as_ring_cb.blockSignals(False)
+
+        # Hardness (FG + BG)
+        if hasattr(self, "_fp_hardness_slider"):
+            hv = round(float(getattr(obj, "hardness", 1.0)) * 100)
+            self._fp_hardness_slider.blockSignals(True)
+            self._fp_hardness_slider.setValue(hv)
+            self._fp_hardness_slider.blockSignals(False)
+            self._fp_hardness_spin.blockSignals(True)
+            self._fp_hardness_spin.setValue(hv)
+            self._fp_hardness_spin.blockSignals(False)
+        if hasattr(self, "_fp_bg_hardness_slider"):
+            bhv = round(float(getattr(obj, "bg_hardness", 1.0)) * 100)
+            self._fp_bg_hardness_slider.blockSignals(True)
+            self._fp_bg_hardness_slider.setValue(bhv)
+            self._fp_bg_hardness_slider.blockSignals(False)
+            self._fp_bg_hardness_spin.blockSignals(True)
+            self._fp_bg_hardness_spin.setValue(bhv)
+            self._fp_bg_hardness_spin.blockSignals(False)
+
+        # BG2 Select-pickup sync — mirror what path_options does for
+        # the center-to-center Path tool.  Without this, picking up a
+        # two-background freeform path leaves the BG2 sub-widgets
+        # (colour, width, line type, dash/gap, cap, texture, hardness)
+        # at their stale previous values.
+        bg2_enabled = bool(getattr(obj, "bg2_enabled", False))
+        bg3_enabled = bool(getattr(obj, "bg3_enabled", False))
+        if hasattr(self, "_fp_num_bg_combo"):
+            self._fp_num_bg_combo.blockSignals(True)
+            if bg3_enabled:
+                self._fp_num_bg_combo.setCurrentText("3")
+            elif bg2_enabled:
+                self._fp_num_bg_combo.setCurrentText("2")
+            else:
+                self._fp_num_bg_combo.setCurrentText("1")
+            self._fp_num_bg_combo.blockSignals(False)
+        if hasattr(self, "_fp_bg2_container"):
+            self._fp_bg2_container.setVisible(
+                bool(getattr(obj, "bg_enabled", False)) and bg2_enabled,
+            )
+        bg2_is_tex = bool(getattr(obj, "bg2_texture_id", ""))
+        if hasattr(self, "_fp_bg2_paint_mode_group"):
+            self._fp_bg2_paint_mode_group.blockSignals(True)
+            bg2_pm_btn = self._fp_bg2_paint_mode_group.button(
+                1 if bg2_is_tex else 0,
+            )
+            if bg2_pm_btn is not None:
+                bg2_pm_btn.setChecked(True)
+            self._fp_bg2_paint_mode_group.blockSignals(False)
+        if hasattr(self, "_fp_bg2_color_section"):
+            self._fp_bg2_color_section.setVisible(not bg2_is_tex)
+        if hasattr(self, "_fp_bg2_texture_section"):
+            self._fp_bg2_texture_section.setVisible(bg2_is_tex)
+        if hasattr(self, "_fp_bg2_color_btn"):
+            try:
+                update_color_btn(
+                    self._fp_bg2_color_btn,
+                    QColor(getattr(obj, "bg2_color", "#000000")),
+                )
+            except Exception:
+                pass
+        if hasattr(self, "_fp_bg2_width_slider"):
+            w = float(getattr(obj, "bg2_width", 1.0))
+            self._fp_bg2_width_slider.blockSignals(True)
+            self._fp_bg2_width_slider.setValue(int(round(w * 2)))
+            self._fp_bg2_width_slider.blockSignals(False)
+        if hasattr(self, "_fp_bg2_width_spin"):
+            self._fp_bg2_width_spin.blockSignals(True)
+            self._fp_bg2_width_spin.setValue(float(getattr(obj, "bg2_width", 1.0)))
+            self._fp_bg2_width_spin.blockSignals(False)
+        if hasattr(self, "_fp_bg2_line_type_combo"):
+            self._fp_bg2_line_type_combo.blockSignals(True)
+            self._fp_bg2_line_type_combo.setCurrentText(
+                str(getattr(obj, "bg2_line_type", "solid")).capitalize(),
+            )
+            self._fp_bg2_line_type_combo.blockSignals(False)
+        for slider_name, spin_name, attr in (
+            ("_fp_bg2_dash_slider", "_fp_bg2_dash_spin", "bg2_dash_length"),
+            ("_fp_bg2_gap_slider", "_fp_bg2_gap_spin", "bg2_gap_length"),
+        ):
+            val = float(getattr(obj, attr, 1.0))
+            sld = getattr(self, slider_name, None)
+            spn = getattr(self, spin_name, None)
+            if sld is not None:
+                sld.blockSignals(True)
+                try:
+                    sld.setValue(int(round(val * 2)))
+                except Exception:
+                    pass
+                sld.blockSignals(False)
+            if spn is not None:
+                spn.blockSignals(True)
+                try:
+                    spn.setValue(val)
+                except Exception:
+                    pass
+                spn.blockSignals(False)
+        if hasattr(self, "_fp_bg2_dash_cap_combo"):
+            self._fp_bg2_dash_cap_combo.blockSignals(True)
+            self._fp_bg2_dash_cap_combo.setCurrentText(
+                str(getattr(obj, "bg2_dash_cap", "flat")).capitalize(),
+            )
+            self._fp_bg2_dash_cap_combo.blockSignals(False)
+        if hasattr(self, "_fp_bg2_tex_zoom_slider"):
+            tz = float(getattr(obj, "bg2_texture_zoom", 1.0))
+            self._fp_bg2_tex_zoom_slider.blockSignals(True)
+            self._fp_bg2_tex_zoom_slider.setValue(int(round(tz * 10)))
+            self._fp_bg2_tex_zoom_slider.blockSignals(False)
+        if hasattr(self, "_fp_bg2_tex_zoom_spin"):
+            self._fp_bg2_tex_zoom_spin.blockSignals(True)
+            self._fp_bg2_tex_zoom_spin.setValue(
+                float(getattr(obj, "bg2_texture_zoom", 1.0)),
+            )
+            self._fp_bg2_tex_zoom_spin.blockSignals(False)
+        if hasattr(self, "_fp_bg2_tex_rotation_slider"):
+            tr = int(getattr(obj, "bg2_texture_rotation", 0))
+            self._fp_bg2_tex_rotation_slider.blockSignals(True)
+            self._fp_bg2_tex_rotation_slider.setValue(tr)
+            self._fp_bg2_tex_rotation_slider.blockSignals(False)
+        if hasattr(self, "_fp_bg2_tex_rotation_spin"):
+            self._fp_bg2_tex_rotation_spin.blockSignals(True)
+            self._fp_bg2_tex_rotation_spin.setValue(
+                int(getattr(obj, "bg2_texture_rotation", 0)),
+            )
+            self._fp_bg2_tex_rotation_spin.blockSignals(False)
+        if hasattr(self, "_fp_bg2_hardness_slider"):
+            bhv2 = round(float(getattr(obj, "bg2_hardness", 1.0)) * 100)
+            self._fp_bg2_hardness_slider.blockSignals(True)
+            self._fp_bg2_hardness_slider.setValue(bhv2)
+            self._fp_bg2_hardness_slider.blockSignals(False)
+            if hasattr(self, "_fp_bg2_hardness_spin"):
+                self._fp_bg2_hardness_spin.blockSignals(True)
+                self._fp_bg2_hardness_spin.setValue(bhv2)
+                self._fp_bg2_hardness_spin.blockSignals(False)
+
+        # BG3 Select-pickup sync — mirror of the BG2 block above.
+        if hasattr(self, "_fp_bg3_container"):
+            self._fp_bg3_container.setVisible(
+                bool(getattr(obj, "bg_enabled", False)) and bg3_enabled,
+            )
+        bg3_is_tex = bool(getattr(obj, "bg3_texture_id", ""))
+        if hasattr(self, "_fp_bg3_paint_mode_group"):
+            self._fp_bg3_paint_mode_group.blockSignals(True)
+            bg3_pm_btn = self._fp_bg3_paint_mode_group.button(
+                1 if bg3_is_tex else 0,
+            )
+            if bg3_pm_btn is not None:
+                bg3_pm_btn.setChecked(True)
+            self._fp_bg3_paint_mode_group.blockSignals(False)
+        if hasattr(self, "_fp_bg3_color_section"):
+            self._fp_bg3_color_section.setVisible(not bg3_is_tex)
+        if hasattr(self, "_fp_bg3_texture_section"):
+            self._fp_bg3_texture_section.setVisible(bg3_is_tex)
+        if hasattr(self, "_fp_bg3_color_btn"):
+            try:
+                update_color_btn(
+                    self._fp_bg3_color_btn,
+                    QColor(getattr(obj, "bg3_color", "#000000")),
+                )
+            except Exception:
+                pass
+        if hasattr(self, "_fp_bg3_width_slider"):
+            w = float(getattr(obj, "bg3_width", 1.0))
+            self._fp_bg3_width_slider.blockSignals(True)
+            self._fp_bg3_width_slider.setValue(int(round(w * 2)))
+            self._fp_bg3_width_slider.blockSignals(False)
+        if hasattr(self, "_fp_bg3_width_spin"):
+            self._fp_bg3_width_spin.blockSignals(True)
+            self._fp_bg3_width_spin.setValue(float(getattr(obj, "bg3_width", 1.0)))
+            self._fp_bg3_width_spin.blockSignals(False)
+        if hasattr(self, "_fp_bg3_line_type_combo"):
+            self._fp_bg3_line_type_combo.blockSignals(True)
+            self._fp_bg3_line_type_combo.setCurrentText(
+                str(getattr(obj, "bg3_line_type", "solid")).capitalize(),
+            )
+            self._fp_bg3_line_type_combo.blockSignals(False)
+        for slider_name, spin_name, attr in (
+            ("_fp_bg3_dash_slider", "_fp_bg3_dash_spin", "bg3_dash_length"),
+            ("_fp_bg3_gap_slider", "_fp_bg3_gap_spin", "bg3_gap_length"),
+        ):
+            val = float(getattr(obj, attr, 1.0))
+            sld = getattr(self, slider_name, None)
+            spn = getattr(self, spin_name, None)
+            if sld is not None:
+                sld.blockSignals(True)
+                try:
+                    sld.setValue(int(round(val * 2)))
+                except Exception:
+                    pass
+                sld.blockSignals(False)
+            if spn is not None:
+                spn.blockSignals(True)
+                try:
+                    spn.setValue(val)
+                except Exception:
+                    pass
+                spn.blockSignals(False)
+        if hasattr(self, "_fp_bg3_cap_combo"):
+            self._fp_bg3_cap_combo.blockSignals(True)
+            self._fp_bg3_cap_combo.setCurrentText(
+                str(getattr(obj, "bg3_dash_cap", "flat")).capitalize(),
+            )
+            self._fp_bg3_cap_combo.blockSignals(False)
+        if hasattr(self, "_fp_bg3_tex_zoom_slider"):
+            tz = float(getattr(obj, "bg3_texture_zoom", 1.0))
+            self._fp_bg3_tex_zoom_slider.blockSignals(True)
+            self._fp_bg3_tex_zoom_slider.setValue(int(round(tz * 10)))
+            self._fp_bg3_tex_zoom_slider.blockSignals(False)
+        if hasattr(self, "_fp_bg3_tex_zoom_spin"):
+            self._fp_bg3_tex_zoom_spin.blockSignals(True)
+            self._fp_bg3_tex_zoom_spin.setValue(
+                float(getattr(obj, "bg3_texture_zoom", 1.0)),
+            )
+            self._fp_bg3_tex_zoom_spin.blockSignals(False)
+        if hasattr(self, "_fp_bg3_tex_rotation_slider"):
+            tr = int(getattr(obj, "bg3_texture_rotation", 0))
+            self._fp_bg3_tex_rotation_slider.blockSignals(True)
+            self._fp_bg3_tex_rotation_slider.setValue(tr)
+            self._fp_bg3_tex_rotation_slider.blockSignals(False)
+        if hasattr(self, "_fp_bg3_tex_rotation_spin"):
+            self._fp_bg3_tex_rotation_spin.blockSignals(True)
+            self._fp_bg3_tex_rotation_spin.setValue(
+                int(getattr(obj, "bg3_texture_rotation", 0)),
+            )
+            self._fp_bg3_tex_rotation_spin.blockSignals(False)
+        bg3_op = int(round(float(getattr(obj, "bg3_opacity", 1.0)) * 100))
+        if hasattr(self, "_fp_bg3_opacity_slider"):
+            self._fp_bg3_opacity_slider.blockSignals(True)
+            self._fp_bg3_opacity_slider.setValue(bg3_op)
+            self._fp_bg3_opacity_slider.blockSignals(False)
+        if hasattr(self, "_fp_bg3_opacity_spin"):
+            self._fp_bg3_opacity_spin.blockSignals(True)
+            self._fp_bg3_opacity_spin.setValue(bg3_op)
+            self._fp_bg3_opacity_spin.blockSignals(False)
+        if hasattr(self, "_fp_bg3_as_ring_cb"):
+            self._fp_bg3_as_ring_cb.blockSignals(True)
+            self._fp_bg3_as_ring_cb.setChecked(bool(getattr(obj, "bg3_as_ring", False)))
+            self._fp_bg3_as_ring_cb.blockSignals(False)
+        if hasattr(self, "_fp_bg3_hardness_slider"):
+            bhv3 = round(float(getattr(obj, "bg3_hardness", 1.0)) * 100)
+            self._fp_bg3_hardness_slider.blockSignals(True)
+            self._fp_bg3_hardness_slider.setValue(bhv3)
+            self._fp_bg3_hardness_slider.blockSignals(False)
+            if hasattr(self, "_fp_bg3_hardness_spin"):
+                self._fp_bg3_hardness_spin.blockSignals(True)
+                self._fp_bg3_hardness_spin.setValue(bhv3)
+                self._fp_bg3_hardness_spin.blockSignals(False)
+
     def _apply_to_selected(self, **changes) -> None:
         """Apply property changes to the currently selected FreeformPathObject via command."""
         if (self._fp_tool and self._fp_tool.mode == "select"
@@ -1175,10 +1731,22 @@ class FreeformPathOptions:
             self._fp_tool._interaction = None
             self._fp_tool._notify_selection()  # L13: always notify, not just on switch to draw
             self.dock._tool_manager.notify_cursor_changed()
+            try:
+                self.refresh_ui_from_tool()
+            except Exception:
+                pass
+            try:
+                self.sync_paint_mode_ui()
+            except Exception:
+                pass
 
     def _on_draw_bottom_toggled(self, checked: bool) -> None:
         if self._fp_tool:
             self._fp_tool.draw_on_bottom = checked
+
+    def _on_fp_snap_toggled(self, checked: bool) -> None:
+        if self._fp_tool:
+            self._fp_tool.snap_to_endpoints = bool(checked)
 
     # --- Smoothness ---
 
@@ -1227,6 +1795,8 @@ class FreeformPathOptions:
         self._refresh_texture_filter_combos()
         self._rebuild_texture_browser()
         self._refresh_bg_texture_browser()
+        if hasattr(self, "_fp_bg3_tex_game_combo"):
+            self._refresh_bg3_texture_browser()
 
     def _refresh_texture_filter_combos(self) -> None:
         self._fp_tex_game_combo.blockSignals(True)
@@ -1290,7 +1860,7 @@ class FreeformPathOptions:
         btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
         btn.setFixedSize(56, 70)
         game_info = f"  ({tex.game})" if tex.game else ""
-        btn.setToolTip(f"{tex.display_name}{game_info}\n{tex.category}")
+        btn.setToolTip(f"{tex.display_name}{game_info}\n{tex.category}\n(Double-click for full preview)")
         pixmap = self._get_texture_thumb(tex)
         if pixmap:
             btn.setIcon(QIcon(pixmap))
@@ -1298,6 +1868,9 @@ class FreeformPathOptions:
         btn.setText(tex.display_name[:8])
         btn.setStyleSheet("QToolButton { padding: 1px; }")
         btn.clicked.connect(lambda checked=False, t=tex: self._on_texture_clicked(t))
+        install_texture_doubleclick(
+            btn, lambda t=tex: t.file_path(), lambda t=tex: t.display_name,
+        )
         return btn
 
     def _get_texture_thumb(self, tex: LibraryTexture) -> QPixmap | None:
@@ -1305,15 +1878,10 @@ class FreeformPathOptions:
             return self._texture_thumb_cache[tex.id]
         if not tex.exists():
             return None
-        image = QImage(tex.file_path())
-        if image.isNull():
+        from app.io.texture_thumb_cache import load_thumb
+        pixmap = load_thumb(tex.file_path(), 48)
+        if pixmap is None:
             return None
-        scaled = image.scaled(
-            48, 48,
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        pixmap = QPixmap.fromImage(scaled)
         self._texture_thumb_cache[tex.id] = pixmap
         return pixmap
 
@@ -1339,7 +1907,10 @@ class FreeformPathOptions:
         self._sync_texture_sidebar()
 
     def _on_open_texture_manager(self) -> None:
-        dialog = TextureManagerDialog(self.dock)
+        initial = getattr(self._fp_tool, "texture_id", None) or None
+        dialog = TextureManagerDialog(
+            self.dock, initial_texture_id=initial,
+        )
         dialog.catalog_changed.connect(self._on_texture_manager_changed)
         dialog.exec()
 
@@ -1576,6 +2147,928 @@ class FreeformPathOptions:
         self._fp_tool.dash_cap = cap
         self._apply_to_selected(dash_cap=cap)
 
+    # --- Background Path 2 (full widget block mirroring BG1) ---
+
+    def _build_fp_bg2_widgets(self, parent, tool) -> QWidget:
+        """Build the SECOND background path widget block with the same
+        full BG1-identical UI (Paint Mode, Color-section with palette,
+        Texture-section with thumbnail grid, Width, Line Type,
+        Dash/Gap/Cap, Opacity, Hardness)."""
+        container = QWidget(parent)
+        vl = QVBoxLayout(container)
+        vl.setContentsMargins(0, 2, 0, 0)
+        vl.setSpacing(4)
+
+        hdr = QLabel("<b>Background Path 2</b>")
+        hdr.setToolTip("Second background stroke drawn UNDERNEATH bg1.")
+        vl.addWidget(hdr)
+
+        is_bg2_texture = bool(tool.bg2_texture_id)
+        bg2_pm_group = QGroupBox("Paint Mode")
+        bg2_pm_gl = QVBoxLayout(bg2_pm_group)
+        bg2_pm_gl.setContentsMargins(6, 4, 6, 4)
+        bg2_pm_gl.setSpacing(4)
+        bg2_pm_btn_layout = QHBoxLayout()
+        bg2_pm_color_btn = QPushButton("Color")
+        bg2_pm_color_btn.setCheckable(True)
+        bg2_pm_color_btn.setChecked(not is_bg2_texture)
+        bg2_pm_texture_btn = QPushButton("Texture")
+        bg2_pm_texture_btn.setCheckable(True)
+        bg2_pm_texture_btn.setChecked(is_bg2_texture)
+        self._fp_bg2_paint_mode_group = QButtonGroup(parent)
+        self._fp_bg2_paint_mode_group.setExclusive(True)
+        self._fp_bg2_paint_mode_group.addButton(bg2_pm_color_btn, 0)
+        self._fp_bg2_paint_mode_group.addButton(bg2_pm_texture_btn, 1)
+        self._fp_bg2_paint_mode_group.idToggled.connect(self._on_bg2_paint_mode_changed)
+        bg2_pm_btn_layout.addWidget(bg2_pm_color_btn)
+        bg2_pm_btn_layout.addWidget(bg2_pm_texture_btn)
+        bg2_pm_gl.addLayout(bg2_pm_btn_layout)
+        vl.addWidget(bg2_pm_group)
+
+        # BG2 Color section
+        self._fp_bg2_color_section = QGroupBox("Color")
+        bg2_color_sec_layout = QVBoxLayout(self._fp_bg2_color_section)
+        bg2_color_sec_layout.setContentsMargins(6, 4, 6, 4)
+        bg2_color_sec_layout.setSpacing(4)
+
+        bg2_color_row = QHBoxLayout()
+        bg2_color_row.addWidget(QLabel("Color:"))
+        self._fp_bg2_color_btn = QPushButton()
+        self._fp_bg2_color_btn.setFixedSize(40, 25)
+        self._fp_bg2_color_btn.setToolTip("Click to pick the bg2 path color")
+        update_color_btn(self._fp_bg2_color_btn, QColor(tool.bg2_color))
+        self._fp_bg2_color_btn.clicked.connect(self._on_bg2_color_pick)
+        bg2_color_row.addWidget(self._fp_bg2_color_btn)
+        bg2_color_row.addStretch()
+        bg2_color_sec_layout.addLayout(bg2_color_row)
+
+        bg2_pal_sep = QFrame()
+        bg2_pal_sep.setFrameShape(QFrame.Shape.HLine)
+        bg2_pal_sep.setFrameShadow(QFrame.Shadow.Sunken)
+        bg2_color_sec_layout.addWidget(bg2_pal_sep)
+
+        self._fp_bg2_color_grid_widget = QWidget()
+        self._fp_bg2_color_grid_layout = QGridLayout(self._fp_bg2_color_grid_widget)
+        self._fp_bg2_color_grid_layout.setSpacing(3)
+        self._fp_bg2_color_grid_layout.setContentsMargins(0, 0, 0, 0)
+        bg2_color_sec_layout.addWidget(self._fp_bg2_color_grid_widget)
+
+        vl.addWidget(self._fp_bg2_color_section)
+        self._fp_bg2_color_section.setVisible(not is_bg2_texture)
+
+        # BG2 Texture section
+        self._fp_bg2_texture_section = QGroupBox("Texture")
+        bg2_tex_sec_layout = QVBoxLayout(self._fp_bg2_texture_section)
+        bg2_tex_sec_layout.setContentsMargins(6, 4, 6, 4)
+        bg2_tex_sec_layout.setSpacing(4)
+
+        bg2_tex_game_row = QHBoxLayout()
+        bg2_tex_game_row.addWidget(QLabel("Game:"))
+        self._fp_bg2_tex_game_combo = QComboBox()
+        self._fp_bg2_tex_game_combo.setMinimumWidth(80)
+        self._fp_bg2_tex_game_combo.currentTextChanged.connect(self._on_bg2_tex_filter_changed)
+        bg2_tex_game_row.addWidget(self._fp_bg2_tex_game_combo, stretch=1)
+        bg2_tex_sec_layout.addLayout(bg2_tex_game_row)
+
+        bg2_tex_cat_row = QHBoxLayout()
+        bg2_tex_cat_row.addWidget(QLabel("Category:"))
+        self._fp_bg2_tex_category_combo = QComboBox()
+        self._fp_bg2_tex_category_combo.setMinimumWidth(80)
+        self._fp_bg2_tex_category_combo.currentTextChanged.connect(self._on_bg2_tex_filter_changed)
+        bg2_tex_cat_row.addWidget(self._fp_bg2_tex_category_combo, stretch=1)
+        bg2_tex_sec_layout.addLayout(bg2_tex_cat_row)
+
+        bg2_tex_search_row = QHBoxLayout()
+        bg2_tex_search_row.addWidget(QLabel("Search:"))
+        self._fp_bg2_tex_search_edit = QLineEdit()
+        self._fp_bg2_tex_search_edit.setPlaceholderText("Filter by name...")
+        self._fp_bg2_tex_search_edit.textChanged.connect(self._on_bg2_tex_filter_changed)
+        bg2_tex_search_row.addWidget(self._fp_bg2_tex_search_edit, stretch=1)
+        bg2_tex_sec_layout.addLayout(bg2_tex_search_row)
+
+        self._fp_bg2_tex_scroll = QScrollArea()
+        self._fp_bg2_tex_scroll.setWidgetResizable(True)
+        self._fp_bg2_tex_scroll.setFixedHeight(210)
+        bg2_tex_grid_container = QWidget()
+        self._fp_bg2_tex_grid_layout = QGridLayout(bg2_tex_grid_container)
+        self._fp_bg2_tex_grid_layout.setSpacing(4)
+        self._fp_bg2_tex_grid_layout.setContentsMargins(2, 2, 2, 2)
+        self._fp_bg2_tex_scroll.setWidget(bg2_tex_grid_container)
+        bg2_tex_sec_layout.addWidget(self._fp_bg2_tex_scroll)
+
+        bg2_tex_btn_row = QHBoxLayout()
+        bg2_tex_mgr_btn = QPushButton("Manager...")
+        bg2_tex_mgr_btn.clicked.connect(self._on_open_texture_manager)
+        bg2_tex_btn_row.addWidget(bg2_tex_mgr_btn)
+        self._fp_bg2_tex_expand_btn = QPushButton("Expand")
+        self._fp_bg2_tex_expand_btn.setCheckable(True)
+        self._fp_bg2_tex_expand_btn.clicked.connect(self._on_toggle_bg2_texture_sidebar)
+        bg2_tex_btn_row.addWidget(self._fp_bg2_tex_expand_btn)
+        bg2_tex_sec_layout.addLayout(bg2_tex_btn_row)
+
+        bg2_tex_sep = QFrame()
+        bg2_tex_sep.setFrameShape(QFrame.Shape.HLine)
+        bg2_tex_sep.setFrameShadow(QFrame.Shadow.Sunken)
+        bg2_tex_sec_layout.addWidget(bg2_tex_sep)
+
+        bg2_tex_zoom_row = QHBoxLayout()
+        bg2_tex_zoom_row.addWidget(QLabel("Zoom:"))
+        self._fp_bg2_tex_zoom_slider = QSlider(Qt.Orientation.Horizontal)
+        self._fp_bg2_tex_zoom_slider.setRange(1, 100)
+        self._fp_bg2_tex_zoom_slider.setValue(int(tool.bg2_texture_zoom * 10))
+        self._fp_bg2_tex_zoom_slider.valueChanged.connect(self._on_fp_bg2_tex_zoom_slider)
+        bg2_tex_zoom_row.addWidget(self._fp_bg2_tex_zoom_slider, stretch=1)
+        self._fp_bg2_tex_zoom_spin = QDoubleSpinBox()
+        self._fp_bg2_tex_zoom_spin.setRange(0.1, 10.0)
+        self._fp_bg2_tex_zoom_spin.setSingleStep(0.1)
+        self._fp_bg2_tex_zoom_spin.setDecimals(2)
+        self._fp_bg2_tex_zoom_spin.setSuffix("x")
+        self._fp_bg2_tex_zoom_spin.setValue(tool.bg2_texture_zoom)
+        self._fp_bg2_tex_zoom_spin.setFixedWidth(70)
+        self._fp_bg2_tex_zoom_spin.valueChanged.connect(self._on_fp_bg2_tex_zoom_spin)
+        bg2_tex_zoom_row.addWidget(self._fp_bg2_tex_zoom_spin)
+        bg2_tex_sec_layout.addLayout(bg2_tex_zoom_row)
+
+        bg2_tex_rot_row = QHBoxLayout()
+        bg2_tex_rot_row.addWidget(QLabel("Rotation:"))
+        self._fp_bg2_tex_rotation_slider = QSlider(Qt.Orientation.Horizontal)
+        self._fp_bg2_tex_rotation_slider.setRange(0, 359)
+        self._fp_bg2_tex_rotation_slider.setValue(int(tool.bg2_texture_rotation))
+        self._fp_bg2_tex_rotation_slider.valueChanged.connect(self._on_fp_bg2_tex_rot_slider)
+        bg2_tex_rot_row.addWidget(self._fp_bg2_tex_rotation_slider, stretch=1)
+        self._fp_bg2_tex_rotation_spin = QSpinBox()
+        self._fp_bg2_tex_rotation_spin.setRange(0, 359)
+        self._fp_bg2_tex_rotation_spin.setSuffix("°")
+        self._fp_bg2_tex_rotation_spin.setWrapping(True)
+        self._fp_bg2_tex_rotation_spin.setValue(int(tool.bg2_texture_rotation))
+        self._fp_bg2_tex_rotation_spin.setFixedWidth(60)
+        self._fp_bg2_tex_rotation_spin.valueChanged.connect(self._on_fp_bg2_tex_rot_spin)
+        bg2_tex_rot_row.addWidget(self._fp_bg2_tex_rotation_spin)
+        bg2_tex_sec_layout.addLayout(bg2_tex_rot_row)
+
+        self._fp_bg2_tex_rot_buttons: list[QPushButton] = []
+        bg2_tex_rot_btn_row = QHBoxLayout()
+        bg2_tex_rot_btn_row.setSpacing(2)
+        for deg in (0, 60, 90, 120, 180, 270):
+            btn = QPushButton(f"{deg}")
+            btn.setCheckable(True)
+            btn.setFixedWidth(32)
+            btn.setChecked(deg == int(tool.bg2_texture_rotation))
+            btn.clicked.connect(lambda _, d=deg: self._on_bg2_tex_rot_preset(d))
+            bg2_tex_rot_btn_row.addWidget(btn)
+            self._fp_bg2_tex_rot_buttons.append(btn)
+        bg2_tex_rot_btn_row.addStretch()
+        bg2_tex_sec_layout.addLayout(bg2_tex_rot_btn_row)
+
+        vl.addWidget(self._fp_bg2_texture_section)
+        self._fp_bg2_texture_section.setVisible(is_bg2_texture)
+
+        # BG2 Width
+        self._fp_bg2_width_slider = QSlider(Qt.Orientation.Horizontal)
+        self._fp_bg2_width_slider.setRange(1, 200)
+        self._fp_bg2_width_slider.setValue(int(tool.bg2_width * 2))
+        self._fp_bg2_width_slider.valueChanged.connect(self._on_fp_bg2_width_slider)
+        bg2_w_row = QHBoxLayout()
+        bg2_w_row.addWidget(QLabel("Width:"))
+        bg2_w_row.addWidget(self._fp_bg2_width_slider, stretch=1)
+        self._fp_bg2_width_spin = QDoubleSpinBox()
+        self._fp_bg2_width_spin.setRange(0.5, 100.0)
+        self._fp_bg2_width_spin.setSingleStep(0.5)
+        self._fp_bg2_width_spin.setValue(tool.bg2_width)
+        self._fp_bg2_width_spin.setFixedWidth(65)
+        self._fp_bg2_width_spin.valueChanged.connect(self._on_fp_bg2_width_spin)
+        bg2_w_row.addWidget(self._fp_bg2_width_spin)
+        vl.addLayout(bg2_w_row)
+
+        # BG2 Line Type
+        bg2_lt_row = QHBoxLayout()
+        bg2_lt_row.addWidget(QLabel("Type:"))
+        self._fp_bg2_line_type_combo = QComboBox()
+        self._fp_bg2_line_type_combo.addItems(_LINE_TYPES)
+        self._fp_bg2_line_type_combo.setCurrentText(
+            _LINE_TYPE_REVERSE.get(tool.bg2_line_type, "Solid"),
+        )
+        self._fp_bg2_line_type_combo.currentTextChanged.connect(self._on_bg2_line_type_changed)
+        bg2_lt_row.addWidget(self._fp_bg2_line_type_combo, stretch=1)
+        vl.addLayout(bg2_lt_row)
+
+        # BG2 Dash/Gap/Cap
+        self._fp_bg2_dash_container = QWidget()
+        bg2_dash_c_layout = QVBoxLayout(self._fp_bg2_dash_container)
+        bg2_dash_c_layout.setContentsMargins(0, 0, 0, 0)
+
+        bg2_dash_row = QHBoxLayout()
+        bg2_dash_row.addWidget(QLabel("Dash:"))
+        self._fp_bg2_dash_slider = QSlider(Qt.Orientation.Horizontal)
+        self._fp_bg2_dash_slider.setRange(1, 300)
+        self._fp_bg2_dash_slider.setValue(max(1, round(tool.bg2_dash_length * 10)))
+        self._fp_bg2_dash_slider.valueChanged.connect(self._on_fp_bg2_dash_slider)
+        bg2_dash_row.addWidget(self._fp_bg2_dash_slider, stretch=1)
+        self._fp_bg2_dash_spin = QDoubleSpinBox()
+        self._fp_bg2_dash_spin.setRange(0.1, 30.0)
+        self._fp_bg2_dash_spin.setSingleStep(0.1)
+        self._fp_bg2_dash_spin.setDecimals(1)
+        self._fp_bg2_dash_spin.setValue(tool.bg2_dash_length)
+        self._fp_bg2_dash_spin.setFixedWidth(60)
+        self._fp_bg2_dash_spin.valueChanged.connect(self._on_fp_bg2_dash_spin)
+        bg2_dash_row.addWidget(self._fp_bg2_dash_spin)
+        bg2_dash_c_layout.addLayout(bg2_dash_row)
+
+        bg2_gap_row = QHBoxLayout()
+        bg2_gap_row.addWidget(QLabel("Gap:"))
+        self._fp_bg2_gap_slider = QSlider(Qt.Orientation.Horizontal)
+        self._fp_bg2_gap_slider.setRange(1, 300)
+        self._fp_bg2_gap_slider.setValue(max(1, round(tool.bg2_gap_length * 10)))
+        self._fp_bg2_gap_slider.valueChanged.connect(self._on_fp_bg2_gap_slider)
+        bg2_gap_row.addWidget(self._fp_bg2_gap_slider, stretch=1)
+        self._fp_bg2_gap_spin = QDoubleSpinBox()
+        self._fp_bg2_gap_spin.setRange(0.1, 30.0)
+        self._fp_bg2_gap_spin.setSingleStep(0.1)
+        self._fp_bg2_gap_spin.setDecimals(1)
+        self._fp_bg2_gap_spin.setValue(tool.bg2_gap_length)
+        self._fp_bg2_gap_spin.setFixedWidth(60)
+        self._fp_bg2_gap_spin.valueChanged.connect(self._on_fp_bg2_gap_spin)
+        bg2_gap_row.addWidget(self._fp_bg2_gap_spin)
+        bg2_dash_c_layout.addLayout(bg2_gap_row)
+
+        bg2_cap_row = QHBoxLayout()
+        bg2_cap_row.addWidget(QLabel("Cap:"))
+        self._fp_bg2_cap_combo = QComboBox()
+        self._fp_bg2_cap_combo.addItems(_CAP_TYPES)
+        self._fp_bg2_cap_combo.setCurrentText(_CAP_REVERSE.get(tool.bg2_dash_cap, "Flat"))
+        self._fp_bg2_cap_combo.currentTextChanged.connect(self._on_bg2_cap_changed)
+        bg2_cap_row.addWidget(self._fp_bg2_cap_combo, stretch=1)
+        bg2_dash_c_layout.addLayout(bg2_cap_row)
+
+        self._fp_bg2_dash_container.setEnabled(tool.bg2_line_type != "solid")
+        vl.addWidget(self._fp_bg2_dash_container)
+
+        # BG2 Opacity
+        bg2_opacity_row = QHBoxLayout()
+        bg2_opacity_row.addWidget(QLabel("Opacity:"))
+        self._fp_bg2_opacity_slider = QSlider(Qt.Orientation.Horizontal)
+        self._fp_bg2_opacity_slider.setRange(0, 100)
+        self._fp_bg2_opacity_slider.setValue(round(tool.bg2_opacity * 100))
+        self._fp_bg2_opacity_slider.valueChanged.connect(self._on_fp_bg2_opacity_slider)
+        bg2_opacity_row.addWidget(self._fp_bg2_opacity_slider, stretch=1)
+        self._fp_bg2_opacity_spin = QSpinBox()
+        self._fp_bg2_opacity_spin.setRange(0, 100)
+        self._fp_bg2_opacity_spin.setSuffix("%")
+        self._fp_bg2_opacity_spin.setValue(round(tool.bg2_opacity * 100))
+        self._fp_bg2_opacity_spin.setFixedWidth(60)
+        self._fp_bg2_opacity_spin.valueChanged.connect(self._on_fp_bg2_opacity_spin)
+        bg2_opacity_row.addWidget(self._fp_bg2_opacity_spin)
+        vl.addLayout(bg2_opacity_row)
+
+        # BG2 Hardness — directly below Opacity.
+        bg2_hardness_row = QHBoxLayout()
+        bg2_hardness_row.addWidget(QLabel("Hardness:"))
+        self._fp_bg2_hardness_slider = QSlider(Qt.Orientation.Horizontal)
+        self._fp_bg2_hardness_slider.setRange(0, 100)
+        self._fp_bg2_hardness_slider.setValue(round(float(getattr(tool, "bg2_hardness", 1.0)) * 100))
+        self._fp_bg2_hardness_slider.valueChanged.connect(self._on_fp_bg2_hardness_slider)
+        bg2_hardness_row.addWidget(self._fp_bg2_hardness_slider, stretch=1)
+        self._fp_bg2_hardness_spin = QSpinBox()
+        self._fp_bg2_hardness_spin.setRange(0, 100)
+        self._fp_bg2_hardness_spin.setSuffix("%")
+        self._fp_bg2_hardness_spin.setValue(round(float(getattr(tool, "bg2_hardness", 1.0)) * 100))
+        self._fp_bg2_hardness_spin.setFixedWidth(60)
+        self._fp_bg2_hardness_spin.valueChanged.connect(self._on_fp_bg2_hardness_spin)
+        bg2_hardness_row.addWidget(self._fp_bg2_hardness_spin)
+        vl.addLayout(bg2_hardness_row)
+
+        # Render-as-ring toggle for bg2 — same idea as bg.
+        self._fp_bg2_as_ring_cb = QCheckBox("Render as Ring")
+        self._fp_bg2_as_ring_cb.setChecked(bool(getattr(tool, "bg2_as_ring", False)))
+        self._fp_bg2_as_ring_cb.setToolTip(
+            "When enabled, bg2 is drawn as a ring — the main line's footprint\n"
+            "is subtracted from the bg2 stroke so a semi-transparent main line\n"
+            "does not reveal the bg2 color underneath.\n"
+            "Solid lines only (no dashes / textures)."
+        )
+        self._fp_bg2_as_ring_cb.toggled.connect(self._on_fp_bg2_as_ring_toggled)
+        vl.addWidget(self._fp_bg2_as_ring_cb)
+
+        self._refresh_bg2_texture_browser()
+
+        return container
+
+    # --- Background Path 3 (full widget block mirroring BG2) ---
+
+    def _build_fp_bg3_widgets(self, parent, tool) -> QWidget:
+        """Build the THIRD background path widget block with the same
+        full BG2-identical UI (Paint Mode, Color-section with palette,
+        Texture-section with thumbnail grid, Width, Line Type,
+        Dash/Gap/Cap, Opacity, Hardness)."""
+        container = QWidget(parent)
+        vl = QVBoxLayout(container)
+        vl.setContentsMargins(0, 2, 0, 0)
+        vl.setSpacing(4)
+
+        hdr = QLabel("<b>Background Path 3</b>")
+        hdr.setToolTip("Third background stroke drawn UNDERNEATH bg2.")
+        vl.addWidget(hdr)
+
+        is_bg3_texture = bool(tool.bg3_texture_id)
+        bg3_pm_group = QGroupBox("Paint Mode")
+        bg3_pm_gl = QVBoxLayout(bg3_pm_group)
+        bg3_pm_gl.setContentsMargins(6, 4, 6, 4)
+        bg3_pm_gl.setSpacing(4)
+        bg3_pm_btn_layout = QHBoxLayout()
+        bg3_pm_color_btn = QPushButton("Color")
+        bg3_pm_color_btn.setCheckable(True)
+        bg3_pm_color_btn.setChecked(not is_bg3_texture)
+        bg3_pm_texture_btn = QPushButton("Texture")
+        bg3_pm_texture_btn.setCheckable(True)
+        bg3_pm_texture_btn.setChecked(is_bg3_texture)
+        self._fp_bg3_paint_mode_group = QButtonGroup(parent)
+        self._fp_bg3_paint_mode_group.setExclusive(True)
+        self._fp_bg3_paint_mode_group.addButton(bg3_pm_color_btn, 0)
+        self._fp_bg3_paint_mode_group.addButton(bg3_pm_texture_btn, 1)
+        self._fp_bg3_paint_mode_group.idToggled.connect(self._on_bg3_paint_mode_changed)
+        bg3_pm_btn_layout.addWidget(bg3_pm_color_btn)
+        bg3_pm_btn_layout.addWidget(bg3_pm_texture_btn)
+        bg3_pm_gl.addLayout(bg3_pm_btn_layout)
+        vl.addWidget(bg3_pm_group)
+
+        # BG3 Color section
+        self._fp_bg3_color_section = QGroupBox("Color")
+        bg3_color_sec_layout = QVBoxLayout(self._fp_bg3_color_section)
+        bg3_color_sec_layout.setContentsMargins(6, 4, 6, 4)
+        bg3_color_sec_layout.setSpacing(4)
+
+        bg3_color_row = QHBoxLayout()
+        bg3_color_row.addWidget(QLabel("Color:"))
+        self._fp_bg3_color_btn = QPushButton()
+        self._fp_bg3_color_btn.setFixedSize(40, 25)
+        self._fp_bg3_color_btn.setToolTip("Click to pick the bg3 path color")
+        update_color_btn(self._fp_bg3_color_btn, QColor(tool.bg3_color))
+        self._fp_bg3_color_btn.clicked.connect(self._on_bg3_color_pick)
+        bg3_color_row.addWidget(self._fp_bg3_color_btn)
+        bg3_color_row.addStretch()
+        bg3_color_sec_layout.addLayout(bg3_color_row)
+
+        bg3_pal_sep = QFrame()
+        bg3_pal_sep.setFrameShape(QFrame.Shape.HLine)
+        bg3_pal_sep.setFrameShadow(QFrame.Shadow.Sunken)
+        bg3_color_sec_layout.addWidget(bg3_pal_sep)
+
+        self._fp_bg3_color_grid_widget = QWidget()
+        self._fp_bg3_color_grid_layout = QGridLayout(self._fp_bg3_color_grid_widget)
+        self._fp_bg3_color_grid_layout.setSpacing(3)
+        self._fp_bg3_color_grid_layout.setContentsMargins(0, 0, 0, 0)
+        bg3_color_sec_layout.addWidget(self._fp_bg3_color_grid_widget)
+
+        vl.addWidget(self._fp_bg3_color_section)
+        self._fp_bg3_color_section.setVisible(not is_bg3_texture)
+
+        # BG3 Texture section
+        self._fp_bg3_texture_section = QGroupBox("Texture")
+        bg3_tex_sec_layout = QVBoxLayout(self._fp_bg3_texture_section)
+        bg3_tex_sec_layout.setContentsMargins(6, 4, 6, 4)
+        bg3_tex_sec_layout.setSpacing(4)
+
+        bg3_tex_game_row = QHBoxLayout()
+        bg3_tex_game_row.addWidget(QLabel("Game:"))
+        self._fp_bg3_tex_game_combo = QComboBox()
+        self._fp_bg3_tex_game_combo.setMinimumWidth(80)
+        self._fp_bg3_tex_game_combo.currentTextChanged.connect(self._on_bg3_tex_filter_changed)
+        bg3_tex_game_row.addWidget(self._fp_bg3_tex_game_combo, stretch=1)
+        bg3_tex_sec_layout.addLayout(bg3_tex_game_row)
+
+        bg3_tex_cat_row = QHBoxLayout()
+        bg3_tex_cat_row.addWidget(QLabel("Category:"))
+        self._fp_bg3_tex_category_combo = QComboBox()
+        self._fp_bg3_tex_category_combo.setMinimumWidth(80)
+        self._fp_bg3_tex_category_combo.currentTextChanged.connect(self._on_bg3_tex_filter_changed)
+        bg3_tex_cat_row.addWidget(self._fp_bg3_tex_category_combo, stretch=1)
+        bg3_tex_sec_layout.addLayout(bg3_tex_cat_row)
+
+        bg3_tex_search_row = QHBoxLayout()
+        bg3_tex_search_row.addWidget(QLabel("Search:"))
+        self._fp_bg3_tex_search_edit = QLineEdit()
+        self._fp_bg3_tex_search_edit.setPlaceholderText("Filter by name...")
+        self._fp_bg3_tex_search_edit.textChanged.connect(self._on_bg3_tex_filter_changed)
+        bg3_tex_search_row.addWidget(self._fp_bg3_tex_search_edit, stretch=1)
+        bg3_tex_sec_layout.addLayout(bg3_tex_search_row)
+
+        self._fp_bg3_tex_scroll = QScrollArea()
+        self._fp_bg3_tex_scroll.setWidgetResizable(True)
+        self._fp_bg3_tex_scroll.setFixedHeight(210)
+        bg3_tex_grid_container = QWidget()
+        self._fp_bg3_tex_grid_layout = QGridLayout(bg3_tex_grid_container)
+        self._fp_bg3_tex_grid_layout.setSpacing(4)
+        self._fp_bg3_tex_grid_layout.setContentsMargins(2, 2, 2, 2)
+        self._fp_bg3_tex_scroll.setWidget(bg3_tex_grid_container)
+        bg3_tex_sec_layout.addWidget(self._fp_bg3_tex_scroll)
+
+        bg3_tex_btn_row = QHBoxLayout()
+        bg3_tex_mgr_btn = QPushButton("Manager...")
+        bg3_tex_mgr_btn.clicked.connect(self._on_open_texture_manager)
+        bg3_tex_btn_row.addWidget(bg3_tex_mgr_btn)
+        self._fp_bg3_tex_expand_btn = QPushButton("Expand")
+        self._fp_bg3_tex_expand_btn.setCheckable(True)
+        self._fp_bg3_tex_expand_btn.clicked.connect(self._on_toggle_bg3_texture_sidebar)
+        bg3_tex_btn_row.addWidget(self._fp_bg3_tex_expand_btn)
+        bg3_tex_sec_layout.addLayout(bg3_tex_btn_row)
+
+        bg3_tex_sep = QFrame()
+        bg3_tex_sep.setFrameShape(QFrame.Shape.HLine)
+        bg3_tex_sep.setFrameShadow(QFrame.Shadow.Sunken)
+        bg3_tex_sec_layout.addWidget(bg3_tex_sep)
+
+        bg3_tex_zoom_row = QHBoxLayout()
+        bg3_tex_zoom_row.addWidget(QLabel("Zoom:"))
+        self._fp_bg3_tex_zoom_slider = QSlider(Qt.Orientation.Horizontal)
+        self._fp_bg3_tex_zoom_slider.setRange(1, 100)
+        self._fp_bg3_tex_zoom_slider.setValue(int(tool.bg3_texture_zoom * 10))
+        self._fp_bg3_tex_zoom_slider.valueChanged.connect(self._on_fp_bg3_tex_zoom_slider)
+        bg3_tex_zoom_row.addWidget(self._fp_bg3_tex_zoom_slider, stretch=1)
+        self._fp_bg3_tex_zoom_spin = QDoubleSpinBox()
+        self._fp_bg3_tex_zoom_spin.setRange(0.1, 10.0)
+        self._fp_bg3_tex_zoom_spin.setSingleStep(0.1)
+        self._fp_bg3_tex_zoom_spin.setDecimals(2)
+        self._fp_bg3_tex_zoom_spin.setSuffix("x")
+        self._fp_bg3_tex_zoom_spin.setValue(tool.bg3_texture_zoom)
+        self._fp_bg3_tex_zoom_spin.setFixedWidth(70)
+        self._fp_bg3_tex_zoom_spin.valueChanged.connect(self._on_fp_bg3_tex_zoom_spin)
+        bg3_tex_zoom_row.addWidget(self._fp_bg3_tex_zoom_spin)
+        bg3_tex_sec_layout.addLayout(bg3_tex_zoom_row)
+
+        bg3_tex_rot_row = QHBoxLayout()
+        bg3_tex_rot_row.addWidget(QLabel("Rotation:"))
+        self._fp_bg3_tex_rotation_slider = QSlider(Qt.Orientation.Horizontal)
+        self._fp_bg3_tex_rotation_slider.setRange(0, 359)
+        self._fp_bg3_tex_rotation_slider.setValue(int(tool.bg3_texture_rotation))
+        self._fp_bg3_tex_rotation_slider.valueChanged.connect(self._on_fp_bg3_tex_rot_slider)
+        bg3_tex_rot_row.addWidget(self._fp_bg3_tex_rotation_slider, stretch=1)
+        self._fp_bg3_tex_rotation_spin = QSpinBox()
+        self._fp_bg3_tex_rotation_spin.setRange(0, 359)
+        self._fp_bg3_tex_rotation_spin.setSuffix("°")
+        self._fp_bg3_tex_rotation_spin.setWrapping(True)
+        self._fp_bg3_tex_rotation_spin.setValue(int(tool.bg3_texture_rotation))
+        self._fp_bg3_tex_rotation_spin.setFixedWidth(60)
+        self._fp_bg3_tex_rotation_spin.valueChanged.connect(self._on_fp_bg3_tex_rot_spin)
+        bg3_tex_rot_row.addWidget(self._fp_bg3_tex_rotation_spin)
+        bg3_tex_sec_layout.addLayout(bg3_tex_rot_row)
+
+        self._fp_bg3_tex_rot_buttons: list[QPushButton] = []
+        bg3_tex_rot_btn_row = QHBoxLayout()
+        bg3_tex_rot_btn_row.setSpacing(2)
+        for deg in (0, 60, 90, 120, 180, 270):
+            btn = QPushButton(f"{deg}")
+            btn.setCheckable(True)
+            btn.setFixedWidth(32)
+            btn.setChecked(deg == int(tool.bg3_texture_rotation))
+            btn.clicked.connect(lambda _, d=deg: self._on_bg3_tex_rot_preset(d))
+            bg3_tex_rot_btn_row.addWidget(btn)
+            self._fp_bg3_tex_rot_buttons.append(btn)
+        bg3_tex_rot_btn_row.addStretch()
+        bg3_tex_sec_layout.addLayout(bg3_tex_rot_btn_row)
+
+        vl.addWidget(self._fp_bg3_texture_section)
+        self._fp_bg3_texture_section.setVisible(is_bg3_texture)
+
+        # BG3 Width
+        self._fp_bg3_width_slider = QSlider(Qt.Orientation.Horizontal)
+        self._fp_bg3_width_slider.setRange(1, 200)
+        self._fp_bg3_width_slider.setValue(int(tool.bg3_width * 2))
+        self._fp_bg3_width_slider.valueChanged.connect(self._on_fp_bg3_width_slider)
+        bg3_w_row = QHBoxLayout()
+        bg3_w_row.addWidget(QLabel("Width:"))
+        bg3_w_row.addWidget(self._fp_bg3_width_slider, stretch=1)
+        self._fp_bg3_width_spin = QDoubleSpinBox()
+        self._fp_bg3_width_spin.setRange(0.5, 100.0)
+        self._fp_bg3_width_spin.setSingleStep(0.5)
+        self._fp_bg3_width_spin.setValue(tool.bg3_width)
+        self._fp_bg3_width_spin.setFixedWidth(65)
+        self._fp_bg3_width_spin.valueChanged.connect(self._on_fp_bg3_width_spin)
+        bg3_w_row.addWidget(self._fp_bg3_width_spin)
+        vl.addLayout(bg3_w_row)
+
+        # BG3 Line Type
+        bg3_lt_row = QHBoxLayout()
+        bg3_lt_row.addWidget(QLabel("Type:"))
+        self._fp_bg3_line_type_combo = QComboBox()
+        self._fp_bg3_line_type_combo.addItems(_LINE_TYPES)
+        self._fp_bg3_line_type_combo.setCurrentText(
+            _LINE_TYPE_REVERSE.get(tool.bg3_line_type, "Solid"),
+        )
+        self._fp_bg3_line_type_combo.currentTextChanged.connect(self._on_bg3_line_type_changed)
+        bg3_lt_row.addWidget(self._fp_bg3_line_type_combo, stretch=1)
+        vl.addLayout(bg3_lt_row)
+
+        # BG3 Dash/Gap/Cap
+        self._fp_bg3_dash_container = QWidget()
+        bg3_dash_c_layout = QVBoxLayout(self._fp_bg3_dash_container)
+        bg3_dash_c_layout.setContentsMargins(0, 0, 0, 0)
+
+        bg3_dash_row = QHBoxLayout()
+        bg3_dash_row.addWidget(QLabel("Dash:"))
+        self._fp_bg3_dash_slider = QSlider(Qt.Orientation.Horizontal)
+        self._fp_bg3_dash_slider.setRange(1, 300)
+        self._fp_bg3_dash_slider.setValue(max(1, round(tool.bg3_dash_length * 10)))
+        self._fp_bg3_dash_slider.valueChanged.connect(self._on_fp_bg3_dash_slider)
+        bg3_dash_row.addWidget(self._fp_bg3_dash_slider, stretch=1)
+        self._fp_bg3_dash_spin = QDoubleSpinBox()
+        self._fp_bg3_dash_spin.setRange(0.1, 30.0)
+        self._fp_bg3_dash_spin.setSingleStep(0.1)
+        self._fp_bg3_dash_spin.setDecimals(1)
+        self._fp_bg3_dash_spin.setValue(tool.bg3_dash_length)
+        self._fp_bg3_dash_spin.setFixedWidth(60)
+        self._fp_bg3_dash_spin.valueChanged.connect(self._on_fp_bg3_dash_spin)
+        bg3_dash_row.addWidget(self._fp_bg3_dash_spin)
+        bg3_dash_c_layout.addLayout(bg3_dash_row)
+
+        bg3_gap_row = QHBoxLayout()
+        bg3_gap_row.addWidget(QLabel("Gap:"))
+        self._fp_bg3_gap_slider = QSlider(Qt.Orientation.Horizontal)
+        self._fp_bg3_gap_slider.setRange(1, 300)
+        self._fp_bg3_gap_slider.setValue(max(1, round(tool.bg3_gap_length * 10)))
+        self._fp_bg3_gap_slider.valueChanged.connect(self._on_fp_bg3_gap_slider)
+        bg3_gap_row.addWidget(self._fp_bg3_gap_slider, stretch=1)
+        self._fp_bg3_gap_spin = QDoubleSpinBox()
+        self._fp_bg3_gap_spin.setRange(0.1, 30.0)
+        self._fp_bg3_gap_spin.setSingleStep(0.1)
+        self._fp_bg3_gap_spin.setDecimals(1)
+        self._fp_bg3_gap_spin.setValue(tool.bg3_gap_length)
+        self._fp_bg3_gap_spin.setFixedWidth(60)
+        self._fp_bg3_gap_spin.valueChanged.connect(self._on_fp_bg3_gap_spin)
+        bg3_gap_row.addWidget(self._fp_bg3_gap_spin)
+        bg3_dash_c_layout.addLayout(bg3_gap_row)
+
+        bg3_cap_row = QHBoxLayout()
+        bg3_cap_row.addWidget(QLabel("Cap:"))
+        self._fp_bg3_cap_combo = QComboBox()
+        self._fp_bg3_cap_combo.addItems(_CAP_TYPES)
+        self._fp_bg3_cap_combo.setCurrentText(_CAP_REVERSE.get(tool.bg3_dash_cap, "Flat"))
+        self._fp_bg3_cap_combo.currentTextChanged.connect(self._on_bg3_cap_changed)
+        bg3_cap_row.addWidget(self._fp_bg3_cap_combo, stretch=1)
+        bg3_dash_c_layout.addLayout(bg3_cap_row)
+
+        self._fp_bg3_dash_container.setEnabled(tool.bg3_line_type != "solid")
+        vl.addWidget(self._fp_bg3_dash_container)
+
+        # BG3 Opacity
+        bg3_opacity_row = QHBoxLayout()
+        bg3_opacity_row.addWidget(QLabel("Opacity:"))
+        self._fp_bg3_opacity_slider = QSlider(Qt.Orientation.Horizontal)
+        self._fp_bg3_opacity_slider.setRange(0, 100)
+        self._fp_bg3_opacity_slider.setValue(round(tool.bg3_opacity * 100))
+        self._fp_bg3_opacity_slider.valueChanged.connect(self._on_fp_bg3_opacity_slider)
+        bg3_opacity_row.addWidget(self._fp_bg3_opacity_slider, stretch=1)
+        self._fp_bg3_opacity_spin = QSpinBox()
+        self._fp_bg3_opacity_spin.setRange(0, 100)
+        self._fp_bg3_opacity_spin.setSuffix("%")
+        self._fp_bg3_opacity_spin.setValue(round(tool.bg3_opacity * 100))
+        self._fp_bg3_opacity_spin.setFixedWidth(60)
+        self._fp_bg3_opacity_spin.valueChanged.connect(self._on_fp_bg3_opacity_spin)
+        bg3_opacity_row.addWidget(self._fp_bg3_opacity_spin)
+        vl.addLayout(bg3_opacity_row)
+
+        # BG3 Hardness — directly below Opacity.
+        bg3_hardness_row = QHBoxLayout()
+        bg3_hardness_row.addWidget(QLabel("Hardness:"))
+        self._fp_bg3_hardness_slider = QSlider(Qt.Orientation.Horizontal)
+        self._fp_bg3_hardness_slider.setRange(0, 100)
+        self._fp_bg3_hardness_slider.setValue(round(float(getattr(tool, "bg3_hardness", 1.0)) * 100))
+        self._fp_bg3_hardness_slider.valueChanged.connect(self._on_fp_bg3_hardness_slider)
+        bg3_hardness_row.addWidget(self._fp_bg3_hardness_slider, stretch=1)
+        self._fp_bg3_hardness_spin = QSpinBox()
+        self._fp_bg3_hardness_spin.setRange(0, 100)
+        self._fp_bg3_hardness_spin.setSuffix("%")
+        self._fp_bg3_hardness_spin.setValue(round(float(getattr(tool, "bg3_hardness", 1.0)) * 100))
+        self._fp_bg3_hardness_spin.setFixedWidth(60)
+        self._fp_bg3_hardness_spin.valueChanged.connect(self._on_fp_bg3_hardness_spin)
+        bg3_hardness_row.addWidget(self._fp_bg3_hardness_spin)
+        vl.addLayout(bg3_hardness_row)
+
+        # Render-as-ring toggle for bg3 — same idea as bg/bg2.
+        self._fp_bg3_as_ring_cb = QCheckBox("Render as Ring")
+        self._fp_bg3_as_ring_cb.setChecked(bool(getattr(tool, "bg3_as_ring", False)))
+        self._fp_bg3_as_ring_cb.setToolTip(
+            "When enabled, bg3 is drawn as a ring — the main line's footprint\n"
+            "is subtracted from the bg3 stroke so a semi-transparent main line\n"
+            "does not reveal the bg3 color underneath.\n"
+            "Solid lines only (no dashes / textures)."
+        )
+        self._fp_bg3_as_ring_cb.toggled.connect(self._on_fp_bg3_as_ring_toggled)
+        vl.addWidget(self._fp_bg3_as_ring_cb)
+
+        self._refresh_bg3_texture_browser()
+
+        return container
+
+    def _on_fp_num_bg_changed(self, text: str) -> None:
+        bg2_on = text in ("2", "3")
+        bg3_on = (text == "3")
+        if self._fp_tool:
+            self._fp_tool.bg2_enabled = bg2_on
+            self._fp_tool.bg3_enabled = bg3_on
+        bg_enabled = bool(self._fp_tool.bg_enabled) if self._fp_tool else False
+        self._fp_bg2_container.setVisible(bg_enabled and bg2_on)
+        if hasattr(self, "_fp_bg3_container"):
+            self._fp_bg3_container.setVisible(bg_enabled and bg3_on)
+        self._apply_to_selected(bg2_enabled=bg2_on, bg3_enabled=bg3_on)
+
+    # ---- BG2 Paint Mode + Color ----
+
+    def _on_bg2_paint_mode_changed(self, button_id: int, checked: bool) -> None:
+        if not checked:
+            return
+        use_texture = (button_id == 1)
+        if use_texture:
+            self._fp_bg2_color_section.setVisible(False)
+            self._fp_bg2_texture_section.setVisible(True)
+        else:
+            self._fp_bg2_color_section.setVisible(True)
+            self._fp_bg2_texture_section.setVisible(False)
+            self._fp_tool.bg2_texture_id = ""
+            self._apply_to_selected(bg2_texture_id="")
+
+    def _on_bg2_color_pick(self) -> None:
+        color = QColorDialog.getColor(
+            QColor(self._fp_tool.bg2_color), self.dock, "Pick BG2 Color",
+        )
+        if color.isValid():
+            self._fp_tool.bg2_color = color.name()
+            update_color_btn(self._fp_bg2_color_btn, color)
+            self._apply_to_selected(bg2_color=color.name())
+
+    # ---- BG2 Texture browser ----
+
+    def _refresh_bg2_texture_browser(self) -> None:
+        self._refresh_bg2_texture_filter_combos()
+        self._rebuild_bg2_texture_browser()
+
+    def _refresh_bg2_texture_filter_combos(self) -> None:
+        self._fp_bg2_tex_game_combo.blockSignals(True)
+        current_game = self._fp_bg2_tex_game_combo.currentText()
+        self._fp_bg2_tex_game_combo.clear()
+        self._fp_bg2_tex_game_combo.addItem("All")
+        for g in self._texture_catalog.games():
+            self._fp_bg2_tex_game_combo.addItem(g)
+        idx = self._fp_bg2_tex_game_combo.findText(current_game)
+        if idx >= 0:
+            self._fp_bg2_tex_game_combo.setCurrentIndex(idx)
+        self._fp_bg2_tex_game_combo.blockSignals(False)
+
+        self._fp_bg2_tex_category_combo.blockSignals(True)
+        current_cat = self._fp_bg2_tex_category_combo.currentText()
+        self._fp_bg2_tex_category_combo.clear()
+        self._fp_bg2_tex_category_combo.addItem("All")
+        for cat in self._texture_catalog.categories():
+            self._fp_bg2_tex_category_combo.addItem(cat)
+        idx = self._fp_bg2_tex_category_combo.findText(current_cat)
+        if idx >= 0:
+            self._fp_bg2_tex_category_combo.setCurrentIndex(idx)
+        self._fp_bg2_tex_category_combo.blockSignals(False)
+
+    def _on_bg2_tex_filter_changed(self) -> None:
+        self._rebuild_bg2_texture_browser()
+        self._sync_bg2_texture_sidebar()
+
+    def _filtered_bg2_browser_textures(self) -> list[LibraryTexture]:
+        game = self._fp_bg2_tex_game_combo.currentText()
+        category = self._fp_bg2_tex_category_combo.currentText()
+        search = self._fp_bg2_tex_search_edit.text().strip().lower()
+        result = []
+        for tex in self._texture_catalog.textures:
+            if game != "All" and tex.game != game:
+                continue
+            if category != "All" and tex.category != category:
+                continue
+            if search and search not in tex.display_name.lower():
+                continue
+            result.append(tex)
+        return result
+
+    def _rebuild_bg2_texture_browser(self) -> None:
+        for btn in list(self._bg2_texture_browser_buttons.values()):
+            try:
+                self._fp_bg2_tex_grid_layout.removeWidget(btn)
+                btn.deleteLater()
+            except RuntimeError:
+                pass
+        self._bg2_texture_browser_buttons.clear()
+
+        filtered = self._filtered_bg2_browser_textures()
+        cols = 3
+        for i, tex in enumerate(filtered):
+            btn = self._make_bg2_texture_thumb(tex)
+            row = i // cols
+            col = i % cols
+            self._fp_bg2_tex_grid_layout.addWidget(btn, row, col)
+            self._bg2_texture_browser_buttons[tex.id] = btn
+        self._update_bg2_texture_selection()
+
+    def _make_bg2_texture_thumb(self, tex: LibraryTexture) -> QToolButton:
+        btn = QToolButton()
+        btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+        btn.setFixedSize(56, 70)
+        game_info = f"  ({tex.game})" if tex.game else ""
+        btn.setToolTip(f"{tex.display_name}{game_info}\n{tex.category}\n(Double-click for full preview)")
+        pixmap = self._get_texture_thumb(tex)
+        if pixmap:
+            btn.setIcon(QIcon(pixmap))
+            btn.setIconSize(QSize(48, 48))
+        btn.setText(tex.display_name[:8])
+        btn.setStyleSheet("QToolButton { padding: 1px; }")
+        btn.clicked.connect(lambda checked=False, t=tex: self._on_bg2_texture_clicked(t))
+        install_texture_doubleclick(
+            btn, lambda t=tex: t.file_path(), lambda t=tex: t.display_name,
+        )
+        return btn
+
+    def _on_bg2_texture_clicked(self, tex: LibraryTexture) -> None:
+        self._selected_bg2_browser_texture = tex
+        self._fp_tool.bg2_texture_id = tex.id
+        self._update_bg2_texture_selection()
+        if self._fp_bg2_texture_sidebar and self._fp_bg2_texture_sidebar.isVisible():
+            self._fp_bg2_texture_sidebar.set_selected(tex.id)
+        self._apply_to_selected(bg2_texture_id=tex.id)
+
+    def _update_bg2_texture_selection(self) -> None:
+        sel_id = self._selected_bg2_browser_texture.id if self._selected_bg2_browser_texture else None
+        for tex_id, btn in self._bg2_texture_browser_buttons.items():
+            if sel_id and tex_id == sel_id:
+                btn.setStyleSheet("QToolButton { padding: 1px; border: 2px solid #00aaff; }")
+            else:
+                btn.setStyleSheet("QToolButton { padding: 1px; }")
+
+    def _on_toggle_bg2_texture_sidebar(self, checked: bool) -> None:
+        if checked:
+            self.dock._save_panel_width()
+            if not self._fp_bg2_texture_sidebar:
+                self._fp_bg2_texture_sidebar = TextureBrowserSidebar(self.dock.window())
+                self._fp_bg2_texture_sidebar.texture_clicked.connect(self._on_bg2_tex_sidebar_clicked)
+                self._fp_bg2_texture_sidebar.closed.connect(self._on_bg2_tex_sidebar_closed)
+                main_win = self.dock.window()
+                main_win.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self._fp_bg2_texture_sidebar)
+                main_win.splitDockWidget(self.dock, self._fp_bg2_texture_sidebar, Qt.Orientation.Horizontal)
+            self._fp_bg2_texture_sidebar.show()
+            self._sync_bg2_texture_sidebar()
+        else:
+            if self._fp_bg2_texture_sidebar:
+                self._fp_bg2_texture_sidebar.hide()
+            self.dock._restore_panel_width()
+
+    def _sync_bg2_texture_sidebar(self) -> None:
+        if not self._fp_bg2_texture_sidebar or not self._fp_bg2_texture_sidebar.isVisible():
+            return
+        filtered = self._filtered_bg2_browser_textures()
+        selected_id = self._selected_bg2_browser_texture.id if self._selected_bg2_browser_texture else None
+        self._fp_bg2_texture_sidebar.set_textures(filtered, selected_id)
+
+    def _on_bg2_tex_sidebar_clicked(self, tex: LibraryTexture) -> None:
+        self._on_bg2_texture_clicked(tex)
+
+    def _on_bg2_tex_sidebar_closed(self) -> None:
+        self.dock._restore_panel_width()
+        try:
+            if hasattr(self, "_fp_bg2_tex_expand_btn"):
+                self._fp_bg2_tex_expand_btn.setChecked(False)
+        except RuntimeError:
+            pass
+
+    # ---- BG2 Texture zoom/rotation + rotation presets ----
+
+    def _on_fp_bg2_tex_zoom_slider(self, value: int) -> None:
+        zoom = value / 10.0
+        self._fp_bg2_tex_zoom_spin.blockSignals(True)
+        self._fp_bg2_tex_zoom_spin.setValue(zoom)
+        self._fp_bg2_tex_zoom_spin.blockSignals(False)
+        if self._fp_tool:
+            self._fp_tool.bg2_texture_zoom = zoom
+            self._apply_to_selected(bg2_texture_zoom=zoom)
+
+    def _on_fp_bg2_tex_zoom_spin(self, value: float) -> None:
+        self._fp_bg2_tex_zoom_slider.blockSignals(True)
+        self._fp_bg2_tex_zoom_slider.setValue(int(value * 10))
+        self._fp_bg2_tex_zoom_slider.blockSignals(False)
+        if self._fp_tool:
+            self._fp_tool.bg2_texture_zoom = value
+            self._apply_to_selected(bg2_texture_zoom=value)
+
+    def _on_fp_bg2_tex_rot_slider(self, value: int) -> None:
+        self._fp_bg2_tex_rotation_spin.blockSignals(True)
+        self._fp_bg2_tex_rotation_spin.setValue(value)
+        self._fp_bg2_tex_rotation_spin.blockSignals(False)
+        for btn in self._fp_bg2_tex_rot_buttons:
+            btn.setChecked(int(btn.text()) == value)
+        if self._fp_tool:
+            self._fp_tool.bg2_texture_rotation = float(value)
+            self._apply_to_selected(bg2_texture_rotation=float(value))
+
+    def _on_fp_bg2_tex_rot_spin(self, value: int) -> None:
+        self._fp_bg2_tex_rotation_slider.blockSignals(True)
+        self._fp_bg2_tex_rotation_slider.setValue(value)
+        self._fp_bg2_tex_rotation_slider.blockSignals(False)
+        for btn in self._fp_bg2_tex_rot_buttons:
+            btn.setChecked(int(btn.text()) == value)
+        if self._fp_tool:
+            self._fp_tool.bg2_texture_rotation = float(value)
+            self._apply_to_selected(bg2_texture_rotation=float(value))
+
+    def _on_bg2_tex_rot_preset(self, deg: int) -> None:
+        self._fp_bg2_tex_rotation_slider.blockSignals(True)
+        self._fp_bg2_tex_rotation_slider.setValue(deg)
+        self._fp_bg2_tex_rotation_slider.blockSignals(False)
+        self._fp_bg2_tex_rotation_spin.blockSignals(True)
+        self._fp_bg2_tex_rotation_spin.setValue(deg)
+        self._fp_bg2_tex_rotation_spin.blockSignals(False)
+        for btn in self._fp_bg2_tex_rot_buttons:
+            btn.setChecked(int(btn.text()) == deg)
+        if self._fp_tool:
+            self._fp_tool.bg2_texture_rotation = float(deg)
+            self._apply_to_selected(bg2_texture_rotation=float(deg))
+
+    # ---- BG2 Width / Line Type / Dash / Gap / Cap / Opacity / Hardness ----
+
+    def _on_fp_bg2_width_slider(self, value: int) -> None:
+        w = value / 2.0
+        self._fp_bg2_width_spin.blockSignals(True)
+        self._fp_bg2_width_spin.setValue(w)
+        self._fp_bg2_width_spin.blockSignals(False)
+        self._fp_tool.bg2_width = w
+        self._apply_to_selected(bg2_width=w)
+
+    def _on_fp_bg2_width_spin(self, value: float) -> None:
+        self._fp_bg2_width_slider.blockSignals(True)
+        self._fp_bg2_width_slider.setValue(int(value * 2))
+        self._fp_bg2_width_slider.blockSignals(False)
+        self._fp_tool.bg2_width = value
+        self._apply_to_selected(bg2_width=value)
+
+    def _on_bg2_line_type_changed(self, text: str) -> None:
+        lt = _LINE_TYPE_MAP.get(text, "solid")
+        self._fp_tool.bg2_line_type = lt
+        self._fp_bg2_dash_container.setEnabled(lt != "solid")
+        self._apply_to_selected(bg2_line_type=lt)
+
+    def _on_fp_bg2_dash_slider(self, value: int) -> None:
+        v = value / 10.0
+        self._fp_bg2_dash_spin.blockSignals(True)
+        self._fp_bg2_dash_spin.setValue(v)
+        self._fp_bg2_dash_spin.blockSignals(False)
+        self._fp_tool.bg2_dash_length = v
+        self._apply_to_selected(bg2_dash_length=v)
+
+    def _on_fp_bg2_dash_spin(self, value: float) -> None:
+        self._fp_bg2_dash_slider.blockSignals(True)
+        self._fp_bg2_dash_slider.setValue(max(1, round(value * 10)))
+        self._fp_bg2_dash_slider.blockSignals(False)
+        self._fp_tool.bg2_dash_length = value
+        self._apply_to_selected(bg2_dash_length=value)
+
+    def _on_fp_bg2_gap_slider(self, value: int) -> None:
+        v = value / 10.0
+        self._fp_bg2_gap_spin.blockSignals(True)
+        self._fp_bg2_gap_spin.setValue(v)
+        self._fp_bg2_gap_spin.blockSignals(False)
+        self._fp_tool.bg2_gap_length = v
+        self._apply_to_selected(bg2_gap_length=v)
+
+    def _on_fp_bg2_gap_spin(self, value: float) -> None:
+        self._fp_bg2_gap_slider.blockSignals(True)
+        self._fp_bg2_gap_slider.setValue(max(1, round(value * 10)))
+        self._fp_bg2_gap_slider.blockSignals(False)
+        self._fp_tool.bg2_gap_length = value
+        self._apply_to_selected(bg2_gap_length=value)
+
+    def _on_bg2_cap_changed(self, text: str) -> None:
+        cap = _CAP_MAP.get(text, "flat")
+        self._fp_tool.bg2_dash_cap = cap
+        self._apply_to_selected(bg2_dash_cap=cap)
+
+    def _on_fp_bg2_opacity_slider(self, value: int) -> None:
+        self._fp_bg2_opacity_spin.blockSignals(True)
+        self._fp_bg2_opacity_spin.setValue(value)
+        self._fp_bg2_opacity_spin.blockSignals(False)
+        self._fp_tool.bg2_opacity = value / 100.0
+        self._apply_to_selected(bg2_opacity=value / 100.0)
+
+    def _on_fp_bg2_opacity_spin(self, value: int) -> None:
+        self._fp_bg2_opacity_slider.blockSignals(True)
+        self._fp_bg2_opacity_slider.setValue(value)
+        self._fp_bg2_opacity_slider.blockSignals(False)
+        self._fp_tool.bg2_opacity = value / 100.0
+        self._apply_to_selected(bg2_opacity=value / 100.0)
+
+    def _on_fp_bg2_hardness_slider(self, value: int) -> None:
+        self._fp_bg2_hardness_spin.blockSignals(True)
+        self._fp_bg2_hardness_spin.setValue(value)
+        self._fp_bg2_hardness_spin.blockSignals(False)
+        self._fp_tool.bg2_hardness = value / 100.0
+        self._apply_to_selected(bg2_hardness=value / 100.0)
+
+    def _on_fp_bg2_hardness_spin(self, value: int) -> None:
+        self._fp_bg2_hardness_slider.blockSignals(True)
+        self._fp_bg2_hardness_slider.setValue(value)
+        self._fp_bg2_hardness_slider.blockSignals(False)
+        self._fp_tool.bg2_hardness = value / 100.0
+        self._apply_to_selected(bg2_hardness=value / 100.0)
+
     # --- Background Path ---
 
     def _on_bg_toggled(self, checked: bool) -> None:
@@ -1590,6 +3083,15 @@ class FreeformPathOptions:
             self._fp_bg_width_spin.setValue(fg_width)
             self._fp_bg_width_spin.blockSignals(False)
         self._fp_bg_container.setEnabled(checked)
+        # Number-of-paths dropdown + BG2/BG3 containers depend on bg_enabled.
+        self._fp_num_bg_combo.setEnabled(checked)
+        self._fp_bg2_container.setVisible(
+            checked and bool(self._fp_tool.bg2_enabled)
+        )
+        if hasattr(self, "_fp_bg3_container"):
+            self._fp_bg3_container.setVisible(
+                checked and bool(self._fp_tool.bg3_enabled)
+            )
         self._apply_to_selected(bg_enabled=checked)
 
     def _on_bg_color_pick(self) -> None:
@@ -1694,7 +3196,7 @@ class FreeformPathOptions:
         btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
         btn.setFixedSize(56, 70)
         game_info = f"  ({tex.game})" if tex.game else ""
-        btn.setToolTip(f"{tex.display_name}{game_info}\n{tex.category}")
+        btn.setToolTip(f"{tex.display_name}{game_info}\n{tex.category}\n(Double-click for full preview)")
         pixmap = self._get_texture_thumb(tex)
         if pixmap:
             btn.setIcon(QIcon(pixmap))
@@ -1702,6 +3204,9 @@ class FreeformPathOptions:
         btn.setText(tex.display_name[:8])
         btn.setStyleSheet("QToolButton { padding: 1px; }")
         btn.clicked.connect(lambda checked=False, t=tex: self._on_bg_texture_clicked(t))
+        install_texture_doubleclick(
+            btn, lambda t=tex: t.file_path(), lambda t=tex: t.display_name,
+        )
         return btn
 
     def _on_bg_texture_clicked(self, tex: LibraryTexture) -> None:
@@ -1839,6 +3344,350 @@ class FreeformPathOptions:
         self._fp_bg_opacity_slider.blockSignals(False)
         self._apply_to_selected(bg_opacity=real_val)
 
+    def _on_fp_bg_as_ring_toggled(self, checked: bool) -> None:
+        self._fp_tool.bg_as_ring = bool(checked)
+        self._apply_to_selected(bg_as_ring=bool(checked))
+
+    def _on_fp_bg2_as_ring_toggled(self, checked: bool) -> None:
+        self._fp_tool.bg2_as_ring = bool(checked)
+        self._apply_to_selected(bg2_as_ring=bool(checked))
+
+    # ---- BG3 Paint Mode + Color ----
+
+    def _on_bg3_paint_mode_changed(self, button_id: int, checked: bool) -> None:
+        if not checked:
+            return
+        use_texture = (button_id == 1)
+        if use_texture:
+            self._fp_bg3_color_section.setVisible(False)
+            self._fp_bg3_texture_section.setVisible(True)
+        else:
+            self._fp_bg3_color_section.setVisible(True)
+            self._fp_bg3_texture_section.setVisible(False)
+            self._fp_tool.bg3_texture_id = ""
+            self._apply_to_selected(bg3_texture_id="")
+
+    def _on_bg3_color_pick(self) -> None:
+        color = QColorDialog.getColor(
+            QColor(self._fp_tool.bg3_color), self.dock, "Pick BG3 Color",
+        )
+        if color.isValid():
+            self._fp_tool.bg3_color = color.name()
+            update_color_btn(self._fp_bg3_color_btn, color)
+            self._apply_to_selected(bg3_color=color.name())
+
+    # ---- BG3 Texture browser ----
+
+    def _refresh_bg3_texture_browser(self) -> None:
+        self._refresh_bg3_texture_filter_combos()
+        self._rebuild_bg3_texture_browser()
+
+    def _refresh_bg3_texture_filter_combos(self) -> None:
+        self._fp_bg3_tex_game_combo.blockSignals(True)
+        current_game = self._fp_bg3_tex_game_combo.currentText()
+        self._fp_bg3_tex_game_combo.clear()
+        self._fp_bg3_tex_game_combo.addItem("All")
+        for g in self._texture_catalog.games():
+            self._fp_bg3_tex_game_combo.addItem(g)
+        idx = self._fp_bg3_tex_game_combo.findText(current_game)
+        if idx >= 0:
+            self._fp_bg3_tex_game_combo.setCurrentIndex(idx)
+        self._fp_bg3_tex_game_combo.blockSignals(False)
+
+        self._fp_bg3_tex_category_combo.blockSignals(True)
+        current_cat = self._fp_bg3_tex_category_combo.currentText()
+        self._fp_bg3_tex_category_combo.clear()
+        self._fp_bg3_tex_category_combo.addItem("All")
+        for cat in self._texture_catalog.categories():
+            self._fp_bg3_tex_category_combo.addItem(cat)
+        idx = self._fp_bg3_tex_category_combo.findText(current_cat)
+        if idx >= 0:
+            self._fp_bg3_tex_category_combo.setCurrentIndex(idx)
+        self._fp_bg3_tex_category_combo.blockSignals(False)
+
+    def _on_bg3_tex_filter_changed(self) -> None:
+        self._rebuild_bg3_texture_browser()
+        self._sync_bg3_texture_sidebar()
+
+    def _filtered_bg3_browser_textures(self) -> list[LibraryTexture]:
+        game = self._fp_bg3_tex_game_combo.currentText()
+        category = self._fp_bg3_tex_category_combo.currentText()
+        search = self._fp_bg3_tex_search_edit.text().strip().lower()
+        result = []
+        for tex in self._texture_catalog.textures:
+            if game != "All" and tex.game != game:
+                continue
+            if category != "All" and tex.category != category:
+                continue
+            if search and search not in tex.display_name.lower():
+                continue
+            result.append(tex)
+        return result
+
+    def _rebuild_bg3_texture_browser(self) -> None:
+        for btn in list(self._bg3_texture_browser_buttons.values()):
+            try:
+                self._fp_bg3_tex_grid_layout.removeWidget(btn)
+                btn.deleteLater()
+            except RuntimeError:
+                pass
+        self._bg3_texture_browser_buttons.clear()
+
+        filtered = self._filtered_bg3_browser_textures()
+        cols = 3
+        for i, tex in enumerate(filtered):
+            btn = self._make_bg3_texture_thumb(tex)
+            row = i // cols
+            col = i % cols
+            self._fp_bg3_tex_grid_layout.addWidget(btn, row, col)
+            self._bg3_texture_browser_buttons[tex.id] = btn
+        self._update_bg3_texture_selection()
+
+    def _make_bg3_texture_thumb(self, tex: LibraryTexture) -> QToolButton:
+        btn = QToolButton()
+        btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+        btn.setFixedSize(56, 70)
+        game_info = f"  ({tex.game})" if tex.game else ""
+        btn.setToolTip(f"{tex.display_name}{game_info}\n{tex.category}\n(Double-click for full preview)")
+        pixmap = self._get_texture_thumb(tex)
+        if pixmap:
+            btn.setIcon(QIcon(pixmap))
+            btn.setIconSize(QSize(48, 48))
+        btn.setText(tex.display_name[:8])
+        btn.setStyleSheet("QToolButton { padding: 1px; }")
+        btn.clicked.connect(lambda checked=False, t=tex: self._on_bg3_texture_clicked(t))
+        install_texture_doubleclick(
+            btn, lambda t=tex: t.file_path(), lambda t=tex: t.display_name,
+        )
+        return btn
+
+    def _on_bg3_texture_clicked(self, tex: LibraryTexture) -> None:
+        self._selected_bg3_browser_texture = tex
+        self._fp_tool.bg3_texture_id = tex.id
+        self._update_bg3_texture_selection()
+        if self._fp_bg3_texture_sidebar and self._fp_bg3_texture_sidebar.isVisible():
+            self._fp_bg3_texture_sidebar.set_selected(tex.id)
+        self._apply_to_selected(bg3_texture_id=tex.id)
+
+    def _update_bg3_texture_selection(self) -> None:
+        sel_id = self._selected_bg3_browser_texture.id if self._selected_bg3_browser_texture else None
+        for tex_id, btn in self._bg3_texture_browser_buttons.items():
+            if sel_id and tex_id == sel_id:
+                btn.setStyleSheet("QToolButton { padding: 1px; border: 2px solid #00aaff; }")
+            else:
+                btn.setStyleSheet("QToolButton { padding: 1px; }")
+
+    def _on_toggle_bg3_texture_sidebar(self, checked: bool) -> None:
+        if checked:
+            self.dock._save_panel_width()
+            if not self._fp_bg3_texture_sidebar:
+                self._fp_bg3_texture_sidebar = TextureBrowserSidebar(self.dock.window())
+                self._fp_bg3_texture_sidebar.texture_clicked.connect(self._on_bg3_tex_sidebar_clicked)
+                self._fp_bg3_texture_sidebar.closed.connect(self._on_bg3_tex_sidebar_closed)
+                main_win = self.dock.window()
+                main_win.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self._fp_bg3_texture_sidebar)
+                main_win.splitDockWidget(self.dock, self._fp_bg3_texture_sidebar, Qt.Orientation.Horizontal)
+            self._fp_bg3_texture_sidebar.show()
+            self._sync_bg3_texture_sidebar()
+        else:
+            if self._fp_bg3_texture_sidebar:
+                self._fp_bg3_texture_sidebar.hide()
+            self.dock._restore_panel_width()
+
+    def _sync_bg3_texture_sidebar(self) -> None:
+        if not self._fp_bg3_texture_sidebar or not self._fp_bg3_texture_sidebar.isVisible():
+            return
+        filtered = self._filtered_bg3_browser_textures()
+        selected_id = self._selected_bg3_browser_texture.id if self._selected_bg3_browser_texture else None
+        self._fp_bg3_texture_sidebar.set_textures(filtered, selected_id)
+
+    def _on_bg3_tex_sidebar_clicked(self, tex: LibraryTexture) -> None:
+        self._on_bg3_texture_clicked(tex)
+
+    def _on_bg3_tex_sidebar_closed(self) -> None:
+        self.dock._restore_panel_width()
+        try:
+            if hasattr(self, "_fp_bg3_tex_expand_btn"):
+                self._fp_bg3_tex_expand_btn.setChecked(False)
+        except RuntimeError:
+            pass
+
+    # ---- BG3 Texture zoom/rotation + rotation presets ----
+
+    def _on_fp_bg3_tex_zoom_slider(self, value: int) -> None:
+        zoom = value / 10.0
+        self._fp_bg3_tex_zoom_spin.blockSignals(True)
+        self._fp_bg3_tex_zoom_spin.setValue(zoom)
+        self._fp_bg3_tex_zoom_spin.blockSignals(False)
+        if self._fp_tool:
+            self._fp_tool.bg3_texture_zoom = zoom
+            self._apply_to_selected(bg3_texture_zoom=zoom)
+
+    def _on_fp_bg3_tex_zoom_spin(self, value: float) -> None:
+        self._fp_bg3_tex_zoom_slider.blockSignals(True)
+        self._fp_bg3_tex_zoom_slider.setValue(int(value * 10))
+        self._fp_bg3_tex_zoom_slider.blockSignals(False)
+        if self._fp_tool:
+            self._fp_tool.bg3_texture_zoom = value
+            self._apply_to_selected(bg3_texture_zoom=value)
+
+    def _on_fp_bg3_tex_rot_slider(self, value: int) -> None:
+        self._fp_bg3_tex_rotation_spin.blockSignals(True)
+        self._fp_bg3_tex_rotation_spin.setValue(value)
+        self._fp_bg3_tex_rotation_spin.blockSignals(False)
+        for btn in self._fp_bg3_tex_rot_buttons:
+            btn.setChecked(int(btn.text()) == value)
+        if self._fp_tool:
+            self._fp_tool.bg3_texture_rotation = float(value)
+            self._apply_to_selected(bg3_texture_rotation=float(value))
+
+    def _on_fp_bg3_tex_rot_spin(self, value: int) -> None:
+        self._fp_bg3_tex_rotation_slider.blockSignals(True)
+        self._fp_bg3_tex_rotation_slider.setValue(value)
+        self._fp_bg3_tex_rotation_slider.blockSignals(False)
+        for btn in self._fp_bg3_tex_rot_buttons:
+            btn.setChecked(int(btn.text()) == value)
+        if self._fp_tool:
+            self._fp_tool.bg3_texture_rotation = float(value)
+            self._apply_to_selected(bg3_texture_rotation=float(value))
+
+    def _on_bg3_tex_rot_preset(self, deg: int) -> None:
+        self._fp_bg3_tex_rotation_slider.blockSignals(True)
+        self._fp_bg3_tex_rotation_slider.setValue(deg)
+        self._fp_bg3_tex_rotation_slider.blockSignals(False)
+        self._fp_bg3_tex_rotation_spin.blockSignals(True)
+        self._fp_bg3_tex_rotation_spin.setValue(deg)
+        self._fp_bg3_tex_rotation_spin.blockSignals(False)
+        for btn in self._fp_bg3_tex_rot_buttons:
+            btn.setChecked(int(btn.text()) == deg)
+        if self._fp_tool:
+            self._fp_tool.bg3_texture_rotation = float(deg)
+            self._apply_to_selected(bg3_texture_rotation=float(deg))
+
+    # ---- BG3 Width / Line Type / Dash / Gap / Cap / Opacity / Hardness ----
+
+    def _on_fp_bg3_width_slider(self, value: int) -> None:
+        w = value / 2.0
+        self._fp_bg3_width_spin.blockSignals(True)
+        self._fp_bg3_width_spin.setValue(w)
+        self._fp_bg3_width_spin.blockSignals(False)
+        self._fp_tool.bg3_width = w
+        self._apply_to_selected(bg3_width=w)
+
+    def _on_fp_bg3_width_spin(self, value: float) -> None:
+        self._fp_bg3_width_slider.blockSignals(True)
+        self._fp_bg3_width_slider.setValue(int(value * 2))
+        self._fp_bg3_width_slider.blockSignals(False)
+        self._fp_tool.bg3_width = value
+        self._apply_to_selected(bg3_width=value)
+
+    def _on_bg3_line_type_changed(self, text: str) -> None:
+        lt = _LINE_TYPE_MAP.get(text, "solid")
+        self._fp_tool.bg3_line_type = lt
+        self._fp_bg3_dash_container.setEnabled(lt != "solid")
+        self._apply_to_selected(bg3_line_type=lt)
+
+    def _on_fp_bg3_dash_slider(self, value: int) -> None:
+        v = value / 10.0
+        self._fp_bg3_dash_spin.blockSignals(True)
+        self._fp_bg3_dash_spin.setValue(v)
+        self._fp_bg3_dash_spin.blockSignals(False)
+        self._fp_tool.bg3_dash_length = v
+        self._apply_to_selected(bg3_dash_length=v)
+
+    def _on_fp_bg3_dash_spin(self, value: float) -> None:
+        self._fp_bg3_dash_slider.blockSignals(True)
+        self._fp_bg3_dash_slider.setValue(max(1, round(value * 10)))
+        self._fp_bg3_dash_slider.blockSignals(False)
+        self._fp_tool.bg3_dash_length = value
+        self._apply_to_selected(bg3_dash_length=value)
+
+    def _on_fp_bg3_gap_slider(self, value: int) -> None:
+        v = value / 10.0
+        self._fp_bg3_gap_spin.blockSignals(True)
+        self._fp_bg3_gap_spin.setValue(v)
+        self._fp_bg3_gap_spin.blockSignals(False)
+        self._fp_tool.bg3_gap_length = v
+        self._apply_to_selected(bg3_gap_length=v)
+
+    def _on_fp_bg3_gap_spin(self, value: float) -> None:
+        self._fp_bg3_gap_slider.blockSignals(True)
+        self._fp_bg3_gap_slider.setValue(max(1, round(value * 10)))
+        self._fp_bg3_gap_slider.blockSignals(False)
+        self._fp_tool.bg3_gap_length = value
+        self._apply_to_selected(bg3_gap_length=value)
+
+    def _on_bg3_cap_changed(self, text: str) -> None:
+        cap = _CAP_MAP.get(text, "flat")
+        self._fp_tool.bg3_dash_cap = cap
+        self._apply_to_selected(bg3_dash_cap=cap)
+
+    def _on_fp_bg3_opacity_slider(self, value: int) -> None:
+        self._fp_bg3_opacity_spin.blockSignals(True)
+        self._fp_bg3_opacity_spin.setValue(value)
+        self._fp_bg3_opacity_spin.blockSignals(False)
+        self._fp_tool.bg3_opacity = value / 100.0
+        self._apply_to_selected(bg3_opacity=value / 100.0)
+
+    def _on_fp_bg3_opacity_spin(self, value: int) -> None:
+        self._fp_bg3_opacity_slider.blockSignals(True)
+        self._fp_bg3_opacity_slider.setValue(value)
+        self._fp_bg3_opacity_slider.blockSignals(False)
+        self._fp_tool.bg3_opacity = value / 100.0
+        self._apply_to_selected(bg3_opacity=value / 100.0)
+
+    def _on_fp_bg3_hardness_slider(self, value: int) -> None:
+        self._fp_bg3_hardness_spin.blockSignals(True)
+        self._fp_bg3_hardness_spin.setValue(value)
+        self._fp_bg3_hardness_spin.blockSignals(False)
+        self._fp_tool.bg3_hardness = value / 100.0
+        self._apply_to_selected(bg3_hardness=value / 100.0)
+
+    def _on_fp_bg3_hardness_spin(self, value: int) -> None:
+        self._fp_bg3_hardness_slider.blockSignals(True)
+        self._fp_bg3_hardness_slider.setValue(value)
+        self._fp_bg3_hardness_slider.blockSignals(False)
+        self._fp_tool.bg3_hardness = value / 100.0
+        self._apply_to_selected(bg3_hardness=value / 100.0)
+
+    def _on_fp_bg3_as_ring_toggled(self, checked: bool) -> None:
+        self._fp_tool.bg3_as_ring = bool(checked)
+        self._apply_to_selected(bg3_as_ring=bool(checked))
+
+    # --- Hardness ---
+
+    def _on_fp_hardness_slider(self, value: int) -> None:
+        real_val = value / 100.0
+        self._fp_tool.hardness = real_val
+        self._fp_hardness_spin.blockSignals(True)
+        self._fp_hardness_spin.setValue(value)
+        self._fp_hardness_spin.blockSignals(False)
+        self._apply_to_selected(hardness=real_val)
+
+    def _on_fp_hardness_spin(self, value: int) -> None:
+        real_val = value / 100.0
+        self._fp_tool.hardness = real_val
+        self._fp_hardness_slider.blockSignals(True)
+        self._fp_hardness_slider.setValue(value)
+        self._fp_hardness_slider.blockSignals(False)
+        self._apply_to_selected(hardness=real_val)
+
+    def _on_fp_bg_hardness_slider(self, value: int) -> None:
+        real_val = value / 100.0
+        self._fp_tool.bg_hardness = real_val
+        self._fp_bg_hardness_spin.blockSignals(True)
+        self._fp_bg_hardness_spin.setValue(value)
+        self._fp_bg_hardness_spin.blockSignals(False)
+        self._apply_to_selected(bg_hardness=real_val)
+
+    def _on_fp_bg_hardness_spin(self, value: int) -> None:
+        real_val = value / 100.0
+        self._fp_tool.bg_hardness = real_val
+        self._fp_bg_hardness_slider.blockSignals(True)
+        self._fp_bg_hardness_slider.setValue(value)
+        self._fp_bg_hardness_slider.blockSignals(False)
+        self._apply_to_selected(bg_hardness=real_val)
+
     # --- Palette ---
 
     def _fp_refresh_palette_combo(self) -> None:
@@ -1882,17 +3731,36 @@ class FreeformPathOptions:
         self._fp_bg_palette_color_buttons.clear()
         self._fp_bg_selected_palette_idx = -1
 
+        # Also clear BG2 grid
+        for btn in self._fp_bg2_palette_color_buttons:
+            try:
+                if hasattr(self, "_fp_bg2_color_grid_layout"):
+                    self._fp_bg2_color_grid_layout.removeWidget(btn)
+                btn.deleteLater()
+            except RuntimeError:
+                pass
+        self._fp_bg2_palette_color_buttons.clear()
+        self._fp_bg2_selected_palette_idx = -1
+
+        # Also clear BG3 grid
+        for btn in self._fp_bg3_palette_color_buttons:
+            try:
+                if hasattr(self, "_fp_bg3_color_grid_layout"):
+                    self._fp_bg3_color_grid_layout.removeWidget(btn)
+                btn.deleteLater()
+            except RuntimeError:
+                pass
+        self._fp_bg3_palette_color_buttons.clear()
+        self._fp_bg3_selected_palette_idx = -1
+
         if not self._fp_current_palette:
             return
 
         for i, pc in enumerate(self._fp_current_palette.colors):
             # FG grid button
-            btn = QPushButton()
-            btn.setFixedSize(36, 36)
-            btn.setToolTip(pc.name)
-            self._fp_style_palette_btn(btn, pc.color, selected=False)
+            btn = make_palette_swatch(pc.name, pc.color)
             btn.clicked.connect(
-                lambda checked, idx=i: self._fp_on_palette_color_clicked(idx)
+                lambda checked=False, idx=i: self._fp_on_palette_color_clicked(idx)
             )
             row = i // _PALETTE_GRID_COLS
             col = i % _PALETTE_GRID_COLS
@@ -1901,15 +3769,30 @@ class FreeformPathOptions:
 
             # BG grid button
             if hasattr(self, "_fp_bg_color_grid_layout"):
-                bg_btn = QPushButton()
-                bg_btn.setFixedSize(36, 36)
-                bg_btn.setToolTip(pc.name)
-                self._fp_style_palette_btn(bg_btn, pc.color, selected=False)
+                bg_btn = make_palette_swatch(pc.name, pc.color)
                 bg_btn.clicked.connect(
-                    lambda checked, idx=i: self._fp_on_bg_palette_color_clicked(idx)
+                    lambda checked=False, idx=i: self._fp_on_bg_palette_color_clicked(idx)
                 )
                 self._fp_bg_color_grid_layout.addWidget(bg_btn, row, col)
                 self._fp_bg_palette_color_buttons.append(bg_btn)
+
+            # BG2 grid button
+            if hasattr(self, "_fp_bg2_color_grid_layout"):
+                bg2_btn = make_palette_swatch(pc.name, pc.color)
+                bg2_btn.clicked.connect(
+                    lambda checked=False, idx=i: self._fp_on_bg2_palette_color_clicked(idx)
+                )
+                self._fp_bg2_color_grid_layout.addWidget(bg2_btn, row, col)
+                self._fp_bg2_palette_color_buttons.append(bg2_btn)
+
+            # BG3 grid button
+            if hasattr(self, "_fp_bg3_color_grid_layout"):
+                bg3_btn = make_palette_swatch(pc.name, pc.color)
+                bg3_btn.clicked.connect(
+                    lambda checked=False, idx=i: self._fp_on_bg3_palette_color_clicked(idx)
+                )
+                self._fp_bg3_color_grid_layout.addWidget(bg3_btn, row, col)
+                self._fp_bg3_palette_color_buttons.append(bg3_btn)
 
     def _fp_on_palette_color_clicked(self, idx: int) -> None:
         if not self._fp_current_palette or idx >= len(self._fp_current_palette.colors):
@@ -1961,11 +3844,58 @@ class FreeformPathOptions:
         update_color_btn(self._fp_bg_color_btn, color)
         self._apply_to_selected(bg_color=color.name())
 
-    def _fp_style_palette_btn(self, btn: QPushButton, color_hex: str, selected: bool) -> None:
-        border = "2px solid #00aaff" if selected else "1px solid #555"
-        btn.setStyleSheet(
-            f"background-color: {color_hex}; border: {border};"
+    def _fp_on_bg2_palette_color_clicked(self, idx: int) -> None:
+        if not self._fp_current_palette or idx >= len(self._fp_current_palette.colors):
+            return
+
+        # Deselect previous BG2 selection
+        if 0 <= self._fp_bg2_selected_palette_idx < len(self._fp_bg2_palette_color_buttons):
+            old_pc = self._fp_current_palette.colors[self._fp_bg2_selected_palette_idx]
+            self._fp_style_palette_btn(
+                self._fp_bg2_palette_color_buttons[self._fp_bg2_selected_palette_idx],
+                old_pc.color, selected=False,
+            )
+
+        # Select new
+        self._fp_bg2_selected_palette_idx = idx
+        pc = self._fp_current_palette.colors[idx]
+        self._fp_style_palette_btn(
+            self._fp_bg2_palette_color_buttons[idx], pc.color, selected=True,
         )
+
+        # Set bg2 path color
+        color = QColor(pc.color)
+        self._fp_tool.bg2_color = color.name()
+        update_color_btn(self._fp_bg2_color_btn, color)
+        self._apply_to_selected(bg2_color=color.name())
+
+    def _fp_on_bg3_palette_color_clicked(self, idx: int) -> None:
+        if not self._fp_current_palette or idx >= len(self._fp_current_palette.colors):
+            return
+
+        # Deselect previous BG3 selection
+        if 0 <= self._fp_bg3_selected_palette_idx < len(self._fp_bg3_palette_color_buttons):
+            old_pc = self._fp_current_palette.colors[self._fp_bg3_selected_palette_idx]
+            self._fp_style_palette_btn(
+                self._fp_bg3_palette_color_buttons[self._fp_bg3_selected_palette_idx],
+                old_pc.color, selected=False,
+            )
+
+        # Select new
+        self._fp_bg3_selected_palette_idx = idx
+        pc = self._fp_current_palette.colors[idx]
+        self._fp_style_palette_btn(
+            self._fp_bg3_palette_color_buttons[idx], pc.color, selected=True,
+        )
+
+        # Set bg3 path color
+        color = QColor(pc.color)
+        self._fp_tool.bg3_color = color.name()
+        update_color_btn(self._fp_bg3_color_btn, color)
+        self._apply_to_selected(bg3_color=color.name())
+
+    def _fp_style_palette_btn(self, btn, color_hex: str, selected: bool) -> None:
+        style_palette_swatch(btn, color_hex, selected)
 
     # --- Preset sidebar ---
 
@@ -2051,6 +3981,9 @@ class FreeformPathOptions:
 
     def _fp_current_as_preset(self) -> PathPreset:
         tool = self._fp_tool
+        layer = self._get_layer()
+        def _lg(name, default):
+            return getattr(layer, name, default) if layer is not None else default
         return PathPreset(
             name="(current)",
             smoothness=tool.smoothness,
@@ -2075,12 +4008,128 @@ class FreeformPathOptions:
             bg_texture_rotation=tool.bg_texture_rotation,
             opacity=tool.opacity,
             bg_opacity=tool.bg_opacity,
+            hardness=float(getattr(tool, "hardness", 1.0)),
+            bg_hardness=float(getattr(tool, "bg_hardness", 1.0)),
+            bg_as_ring=bool(getattr(tool, "bg_as_ring", False)),
+            bg2_enabled=bool(getattr(tool, "bg2_enabled", False)),
+            bg2_color=getattr(tool, "bg2_color", "#000000"),
+            bg2_width=float(getattr(tool, "bg2_width", 9.0)),
+            bg2_line_type=getattr(tool, "bg2_line_type", "solid"),
+            bg2_dash_length=float(getattr(tool, "bg2_dash_length", 6.0)),
+            bg2_gap_length=float(getattr(tool, "bg2_gap_length", 4.0)),
+            bg2_dash_cap=getattr(tool, "bg2_dash_cap", "flat"),
+            bg2_texture_id=getattr(tool, "bg2_texture_id", ""),
+            bg2_texture_zoom=float(getattr(tool, "bg2_texture_zoom", 1.0)),
+            bg2_texture_rotation=float(getattr(tool, "bg2_texture_rotation", 0.0)),
+            bg2_opacity=float(getattr(tool, "bg2_opacity", 1.0)),
+            bg2_hardness=float(getattr(tool, "bg2_hardness", 1.0)),
+            bg2_as_ring=bool(getattr(tool, "bg2_as_ring", False)),
+            bg3_enabled=bool(getattr(tool, "bg3_enabled", False)),
+            bg3_color=getattr(tool, "bg3_color", "#000000"),
+            bg3_width=float(getattr(tool, "bg3_width", 11.0)),
+            bg3_line_type=getattr(tool, "bg3_line_type", "solid"),
+            bg3_dash_length=float(getattr(tool, "bg3_dash_length", 6.0)),
+            bg3_gap_length=float(getattr(tool, "bg3_gap_length", 4.0)),
+            bg3_dash_cap=getattr(tool, "bg3_dash_cap", "flat"),
+            bg3_texture_id=getattr(tool, "bg3_texture_id", ""),
+            bg3_texture_zoom=float(getattr(tool, "bg3_texture_zoom", 1.0)),
+            bg3_texture_rotation=float(getattr(tool, "bg3_texture_rotation", 0.0)),
+            bg3_opacity=float(getattr(tool, "bg3_opacity", 1.0)),
+            bg3_hardness=float(getattr(tool, "bg3_hardness", 1.0)),
+            bg3_as_ring=bool(getattr(tool, "bg3_as_ring", False)),
+            draw_on_bottom=bool(getattr(tool, "draw_on_bottom", False)),
+            random=bool(getattr(tool, "random", False)),
+            random_amplitude=float(getattr(tool, "random_amplitude", 2.0)),
+            random_distance=float(getattr(tool, "random_distance", 0.0)),
+            random_endpoint=float(getattr(tool, "random_endpoint", 0.0)),
+            random_offset=float(getattr(tool, "random_offset", 0.0)),
+            random_jitter=float(getattr(tool, "random_jitter", 0.0)),
+            snap_to_endpoints=bool(getattr(tool, "snap_to_endpoints", True)),
+            shadow_enabled=bool(_lg("shadow_enabled", False)),
+            shadow_type=_lg("shadow_type", "outer"),
+            shadow_color=_lg("shadow_color", "#000000"),
+            shadow_opacity=float(_lg("shadow_opacity", 0.5)),
+            shadow_angle=float(_lg("shadow_angle", 120.0)),
+            shadow_distance=float(_lg("shadow_distance", 5.0)),
+            shadow_spread=float(_lg("shadow_spread", 0.0)),
+            shadow_size=float(_lg("shadow_size", 5.0)),
+            bevel_enabled=bool(_lg("bevel_enabled", False)),
+            bevel_type=_lg("bevel_type", "inner"),
+            bevel_angle=float(_lg("bevel_angle", 120.0)),
+            bevel_size=float(_lg("bevel_size", 3.0)),
+            bevel_depth=float(_lg("bevel_depth", 0.5)),
+            bevel_highlight_color=_lg("bevel_highlight_color", "#ffffff"),
+            bevel_highlight_opacity=float(_lg("bevel_highlight_opacity", 0.75)),
+            bevel_shadow_color=_lg("bevel_shadow_color", "#000000"),
+            bevel_shadow_opacity=float(_lg("bevel_shadow_opacity", 0.75)),
+            structure_enabled=bool(_lg("structure_enabled", False)),
+            structure_texture_id=_lg("structure_texture_id", None),
+            structure_scale=float(_lg("structure_scale", 1.0)),
+            structure_depth=float(_lg("structure_depth", 50.0)),
+            structure_invert=bool(_lg("structure_invert", False)),
+            outline_above_effects=bool(_lg("outline_above_effects", False)),
         )
 
     def _fp_render_preview(self, preset: PathPreset) -> None:
         w = max(self._fp_preview.width(), 200)
         h = max(self._fp_preview.height(), 40)
         self._fp_preview.setPixmap(render_path_preview(preset, w, h))
+
+    def _fp_sync_effects_widgets(self, preset: PathPreset) -> None:
+        """Mirror the preset's shadow / bevel / structure values into the
+        Effects-group widgets so the UI matches what was just applied to
+        the layer.  Signals are blocked to prevent re-apply loops."""
+        def _sv(w, fn, *args):
+            try:
+                w.blockSignals(True); fn(*args); w.blockSignals(False)
+            except Exception:
+                pass
+        # Shadow
+        _sv(self._shadow_cb, self._shadow_cb.setChecked, bool(preset.shadow_enabled))
+        self._shadow_container.setEnabled(bool(preset.shadow_enabled))
+        _sv(self._shadow_type_combo, self._shadow_type_combo.setCurrentText,
+            "Inner" if preset.shadow_type == "inner" else "Outer")
+        update_color_btn(self._shadow_color_btn, QColor(preset.shadow_color))
+        _sv(self._shadow_opacity_slider, self._shadow_opacity_slider.setValue,
+            int(round(preset.shadow_opacity * 100)))
+        _sv(self._shadow_opacity_spin, self._shadow_opacity_spin.setValue, int(round(float(preset.shadow_opacity) * 100)))
+        _sv(self._shadow_angle_slider, self._shadow_angle_slider.setValue, int(round(preset.shadow_angle)))
+        _sv(self._shadow_angle_spin, self._shadow_angle_spin.setValue, int(round(preset.shadow_angle)))
+        _sv(self._shadow_dist_slider, self._shadow_dist_slider.setValue, int(round(preset.shadow_distance)))
+        _sv(self._shadow_dist_spin, self._shadow_dist_spin.setValue, float(preset.shadow_distance))
+        _sv(self._shadow_spread_slider, self._shadow_spread_slider.setValue, int(round(preset.shadow_spread)))
+        _sv(self._shadow_spread_spin, self._shadow_spread_spin.setValue, int(round(preset.shadow_spread)))
+        _sv(self._shadow_size_slider, self._shadow_size_slider.setValue, int(round(preset.shadow_size)))
+        _sv(self._shadow_size_spin, self._shadow_size_spin.setValue, float(preset.shadow_size))
+        # Bevel
+        if hasattr(self, "_fp_bevel_cb"):
+            _sv(self._fp_bevel_cb, self._fp_bevel_cb.setChecked, bool(preset.bevel_enabled))
+            self._fp_bevel_container.setEnabled(bool(preset.bevel_enabled))
+            _sv(self._fp_bevel_type_combo, self._fp_bevel_type_combo.setCurrentText,
+                "Outer" if preset.bevel_type == "outer" else "Inner")
+            _sv(self._fp_bevel_angle_slider, self._fp_bevel_angle_slider.setValue, int(round(preset.bevel_angle)))
+            _sv(self._fp_bevel_angle_spin, self._fp_bevel_angle_spin.setValue, int(round(preset.bevel_angle)))
+            _sv(self._fp_bevel_size_slider, self._fp_bevel_size_slider.setValue, int(round(preset.bevel_size * 2)))
+            _sv(self._fp_bevel_size_spin, self._fp_bevel_size_spin.setValue, float(preset.bevel_size))
+            _sv(self._fp_bevel_depth_slider, self._fp_bevel_depth_slider.setValue, int(round(preset.bevel_depth * 100)))
+            _sv(self._fp_bevel_depth_spin, self._fp_bevel_depth_spin.setValue, float(preset.bevel_depth))
+            update_color_btn(self._fp_bevel_hl_btn, QColor(preset.bevel_highlight_color))
+            _sv(self._fp_bevel_hl_opacity, self._fp_bevel_hl_opacity.setValue, int(round(float(preset.bevel_highlight_opacity) * 100)))
+            update_color_btn(self._fp_bevel_sh_btn, QColor(preset.bevel_shadow_color))
+            _sv(self._fp_bevel_sh_opacity, self._fp_bevel_sh_opacity.setValue, int(round(float(preset.bevel_shadow_opacity) * 100)))
+        # Structure
+        if hasattr(self, "_fp_struct_cb"):
+            _sv(self._fp_struct_cb, self._fp_struct_cb.setChecked, bool(preset.structure_enabled))
+            self._fp_struct_container.setEnabled(bool(preset.structure_enabled))
+            if preset.structure_texture_id is not None:
+                idx = self._fp_struct_tex_combo.findData(preset.structure_texture_id)
+                if idx >= 0:
+                    _sv(self._fp_struct_tex_combo, self._fp_struct_tex_combo.setCurrentIndex, idx)
+            _sv(self._fp_struct_scale_slider, self._fp_struct_scale_slider.setValue, int(round(preset.structure_scale * 100)))
+            _sv(self._fp_struct_scale_spin, self._fp_struct_scale_spin.setValue, float(preset.structure_scale))
+            _sv(self._fp_struct_depth_slider, self._fp_struct_depth_slider.setValue, int(round(preset.structure_depth)))
+            _sv(self._fp_struct_depth_spin, self._fp_struct_depth_spin.setValue, int(round(preset.structure_depth)))
+            _sv(self._fp_struct_invert_cb, self._fp_struct_invert_cb.setChecked, bool(preset.structure_invert))
 
     def _fp_on_load(self) -> None:
         name = self._fp_combo.currentText()
@@ -2118,9 +4167,86 @@ class FreeformPathOptions:
         tool.bg_texture_rotation = preset.bg_texture_rotation
         tool.opacity = preset.opacity
         tool.bg_opacity = preset.bg_opacity
+        tool.hardness = float(getattr(preset, "hardness", 1.0))
+        tool.bg_hardness = float(getattr(preset, "bg_hardness", 1.0))
+        tool.bg_as_ring = bool(getattr(preset, "bg_as_ring", False))
+        tool.bg2_enabled = bool(getattr(preset, "bg2_enabled", False))
+        tool.bg2_color = getattr(preset, "bg2_color", "#000000")
+        tool.bg2_width = float(getattr(preset, "bg2_width", 9.0))
+        tool.bg2_line_type = getattr(preset, "bg2_line_type", "solid")
+        tool.bg2_dash_length = float(getattr(preset, "bg2_dash_length", 6.0))
+        tool.bg2_gap_length = float(getattr(preset, "bg2_gap_length", 4.0))
+        tool.bg2_dash_cap = getattr(preset, "bg2_dash_cap", "flat")
+        tool.bg2_texture_id = getattr(preset, "bg2_texture_id", "")
+        tool.bg2_texture_zoom = float(getattr(preset, "bg2_texture_zoom", 1.0))
+        tool.bg2_texture_rotation = float(getattr(preset, "bg2_texture_rotation", 0.0))
+        tool.bg2_opacity = float(getattr(preset, "bg2_opacity", 1.0))
+        tool.bg2_hardness = float(getattr(preset, "bg2_hardness", 1.0))
+        tool.bg2_as_ring = bool(getattr(preset, "bg2_as_ring", False))
+        tool.bg3_enabled = bool(getattr(preset, "bg3_enabled", False))
+        tool.bg3_color = getattr(preset, "bg3_color", "#000000")
+        tool.bg3_width = float(getattr(preset, "bg3_width", 11.0))
+        tool.bg3_line_type = getattr(preset, "bg3_line_type", "solid")
+        tool.bg3_dash_length = float(getattr(preset, "bg3_dash_length", 6.0))
+        tool.bg3_gap_length = float(getattr(preset, "bg3_gap_length", 4.0))
+        tool.bg3_dash_cap = getattr(preset, "bg3_dash_cap", "flat")
+        tool.bg3_texture_id = getattr(preset, "bg3_texture_id", "")
+        tool.bg3_texture_zoom = float(getattr(preset, "bg3_texture_zoom", 1.0))
+        tool.bg3_texture_rotation = float(getattr(preset, "bg3_texture_rotation", 0.0))
+        tool.bg3_opacity = float(getattr(preset, "bg3_opacity", 1.0))
+        tool.bg3_hardness = float(getattr(preset, "bg3_hardness", 1.0))
+        tool.bg3_as_ring = bool(getattr(preset, "bg3_as_ring", False))
+        tool.draw_on_bottom = bool(getattr(preset, "draw_on_bottom", False))
+        tool.random = bool(getattr(preset, "random", False))
+        tool.random_amplitude = float(getattr(preset, "random_amplitude", 2.0))
+        tool.random_distance = float(getattr(preset, "random_distance", 0.0))
+        tool.random_endpoint = float(getattr(preset, "random_endpoint", 0.0))
+        tool.random_offset = float(getattr(preset, "random_offset", 0.0))
+        tool.random_jitter = float(getattr(preset, "random_jitter", 0.0))
+        tool.snap_to_endpoints = bool(getattr(preset, "snap_to_endpoints", True))
+
+        # Apply layer-level effects (shadow / bevel / structure) via the
+        # undoable layer-effect command so Ctrl+Z reverts the preset load.
+        layer = self._get_layer()
+        if layer is not None:
+            self._apply_layer_effect(
+                shadow_enabled=bool(preset.shadow_enabled),
+                shadow_type=preset.shadow_type,
+                shadow_color=preset.shadow_color,
+                shadow_opacity=float(preset.shadow_opacity),
+                shadow_angle=float(preset.shadow_angle),
+                shadow_distance=float(preset.shadow_distance),
+                shadow_spread=float(preset.shadow_spread),
+                shadow_size=float(preset.shadow_size),
+                bevel_enabled=bool(preset.bevel_enabled),
+                bevel_type=preset.bevel_type,
+                bevel_angle=float(preset.bevel_angle),
+                bevel_size=float(preset.bevel_size),
+                bevel_depth=float(preset.bevel_depth),
+                bevel_highlight_color=preset.bevel_highlight_color,
+                bevel_highlight_opacity=float(preset.bevel_highlight_opacity),
+                bevel_shadow_color=preset.bevel_shadow_color,
+                bevel_shadow_opacity=float(preset.bevel_shadow_opacity),
+                structure_enabled=bool(preset.structure_enabled),
+                structure_texture_id=preset.structure_texture_id,
+                structure_scale=float(preset.structure_scale),
+                structure_depth=float(preset.structure_depth),
+                structure_invert=bool(preset.structure_invert),
+                outline_above_effects=bool(preset.outline_above_effects),
+            )
+            try:
+                self._fp_sync_effects_widgets(preset)
+            except Exception:
+                pass
 
         # Sync UI widgets
         update_color_btn(self._fp_color_btn, QColor(preset.color))
+
+        # Snap-to-Endpoints checkbox (Freeform-only)
+        if hasattr(self, "_fp_snap_cb"):
+            self._fp_snap_cb.blockSignals(True)
+            self._fp_snap_cb.setChecked(bool(tool.snap_to_endpoints))
+            self._fp_snap_cb.blockSignals(False)
 
         self._fp_smoothness_slider.blockSignals(True)
         self._fp_smoothness_slider.setValue(int(preset.smoothness * 100))
@@ -2270,6 +4396,236 @@ class FreeformPathOptions:
         self._fp_bg_opacity_spin.setValue(round(preset.bg_opacity * 100))
         self._fp_bg_opacity_spin.blockSignals(False)
 
+        # Hardness (main + bg)
+        hv = int(round(float(getattr(preset, "hardness", 1.0)) * 100))
+        self._fp_hardness_slider.blockSignals(True)
+        self._fp_hardness_slider.setValue(hv)
+        self._fp_hardness_slider.blockSignals(False)
+        self._fp_hardness_spin.blockSignals(True)
+        self._fp_hardness_spin.setValue(hv)
+        self._fp_hardness_spin.blockSignals(False)
+        bhv = int(round(float(getattr(preset, "bg_hardness", 1.0)) * 100))
+        self._fp_bg_hardness_slider.blockSignals(True)
+        self._fp_bg_hardness_slider.setValue(bhv)
+        self._fp_bg_hardness_slider.blockSignals(False)
+        self._fp_bg_hardness_spin.blockSignals(True)
+        self._fp_bg_hardness_spin.setValue(bhv)
+        self._fp_bg_hardness_spin.blockSignals(False)
+
+        # bg_as_ring + draw_on_bottom
+        self._fp_bg_as_ring_cb.blockSignals(True)
+        self._fp_bg_as_ring_cb.setChecked(bool(getattr(preset, "bg_as_ring", False)))
+        self._fp_bg_as_ring_cb.blockSignals(False)
+        self._fp_draw_bottom_cb.blockSignals(True)
+        self._fp_draw_bottom_cb.setChecked(bool(getattr(preset, "draw_on_bottom", False)))
+        self._fp_draw_bottom_cb.blockSignals(False)
+
+        # ========== BG2 (second background path) ==========
+        bg2_on = bool(getattr(preset, "bg2_enabled", False))
+        bg3_on = bool(getattr(preset, "bg3_enabled", False))
+        self._fp_num_bg_combo.blockSignals(True)
+        if bg3_on:
+            self._fp_num_bg_combo.setCurrentText("3")
+        elif bg2_on:
+            self._fp_num_bg_combo.setCurrentText("2")
+        else:
+            self._fp_num_bg_combo.setCurrentText("1")
+        self._fp_num_bg_combo.blockSignals(False)
+        self._fp_bg2_container.setEnabled(bg2_on)
+        self._fp_bg2_container.setVisible(preset.bg_enabled and bg2_on)
+
+        update_color_btn(self._fp_bg2_color_btn,
+                         QColor(getattr(preset, "bg2_color", "#000000")))
+
+        self._fp_bg2_width_slider.blockSignals(True)
+        self._fp_bg2_width_slider.setValue(int(float(getattr(preset, "bg2_width", 9.0)) * 2))
+        self._fp_bg2_width_slider.blockSignals(False)
+        self._fp_bg2_width_spin.blockSignals(True)
+        self._fp_bg2_width_spin.setValue(float(getattr(preset, "bg2_width", 9.0)))
+        self._fp_bg2_width_spin.blockSignals(False)
+
+        self._fp_bg2_line_type_combo.blockSignals(True)
+        self._fp_bg2_line_type_combo.setCurrentText(
+            _LINE_TYPE_REVERSE.get(getattr(preset, "bg2_line_type", "solid"), "Solid")
+        )
+        self._fp_bg2_line_type_combo.blockSignals(False)
+        self._fp_bg2_dash_container.setEnabled(
+            getattr(preset, "bg2_line_type", "solid") != "solid"
+        )
+
+        self._fp_bg2_dash_slider.blockSignals(True)
+        self._fp_bg2_dash_slider.setValue(max(1, round(float(getattr(preset, "bg2_dash_length", 6.0)) * 10)))
+        self._fp_bg2_dash_slider.blockSignals(False)
+        self._fp_bg2_dash_spin.blockSignals(True)
+        self._fp_bg2_dash_spin.setValue(float(getattr(preset, "bg2_dash_length", 6.0)))
+        self._fp_bg2_dash_spin.blockSignals(False)
+
+        self._fp_bg2_gap_slider.blockSignals(True)
+        self._fp_bg2_gap_slider.setValue(max(1, round(float(getattr(preset, "bg2_gap_length", 4.0)) * 10)))
+        self._fp_bg2_gap_slider.blockSignals(False)
+        self._fp_bg2_gap_spin.blockSignals(True)
+        self._fp_bg2_gap_spin.setValue(float(getattr(preset, "bg2_gap_length", 4.0)))
+        self._fp_bg2_gap_spin.blockSignals(False)
+
+        self._fp_bg2_cap_combo.blockSignals(True)
+        self._fp_bg2_cap_combo.setCurrentText(
+            _CAP_REVERSE.get(getattr(preset, "bg2_dash_cap", "flat"), "Flat")
+        )
+        self._fp_bg2_cap_combo.blockSignals(False)
+
+        is_bg2_tex = bool(getattr(preset, "bg2_texture_id", ""))
+        self._fp_bg2_paint_mode_group.blockSignals(True)
+        self._fp_bg2_paint_mode_group.button(1 if is_bg2_tex else 0).setChecked(True)
+        self._fp_bg2_paint_mode_group.blockSignals(False)
+        self._fp_bg2_color_section.setVisible(not is_bg2_tex)
+        self._fp_bg2_texture_section.setVisible(is_bg2_tex)
+        if is_bg2_tex:
+            self._fp_bg2_tex_zoom_slider.blockSignals(True)
+            self._fp_bg2_tex_zoom_slider.setValue(int(float(getattr(preset, "bg2_texture_zoom", 1.0)) * 10))
+            self._fp_bg2_tex_zoom_slider.blockSignals(False)
+            self._fp_bg2_tex_zoom_spin.blockSignals(True)
+            self._fp_bg2_tex_zoom_spin.setValue(float(getattr(preset, "bg2_texture_zoom", 1.0)))
+            self._fp_bg2_tex_zoom_spin.blockSignals(False)
+            self._fp_bg2_tex_rotation_slider.blockSignals(True)
+            self._fp_bg2_tex_rotation_slider.setValue(int(float(getattr(preset, "bg2_texture_rotation", 0.0))))
+            self._fp_bg2_tex_rotation_slider.blockSignals(False)
+            self._fp_bg2_tex_rotation_spin.blockSignals(True)
+            self._fp_bg2_tex_rotation_spin.setValue(int(float(getattr(preset, "bg2_texture_rotation", 0.0))))
+            self._fp_bg2_tex_rotation_spin.blockSignals(False)
+            for btn in self._fp_bg2_tex_rot_buttons:
+                btn.setChecked(int(btn.text()) == int(float(getattr(preset, "bg2_texture_rotation", 0.0))))
+
+        bg2_op = int(round(float(getattr(preset, "bg2_opacity", 1.0)) * 100))
+        self._fp_bg2_opacity_slider.blockSignals(True)
+        self._fp_bg2_opacity_slider.setValue(bg2_op)
+        self._fp_bg2_opacity_slider.blockSignals(False)
+        self._fp_bg2_opacity_spin.blockSignals(True)
+        self._fp_bg2_opacity_spin.setValue(bg2_op)
+        self._fp_bg2_opacity_spin.blockSignals(False)
+
+        bg2_hv = int(round(float(getattr(preset, "bg2_hardness", 1.0)) * 100))
+        self._fp_bg2_hardness_slider.blockSignals(True)
+        self._fp_bg2_hardness_slider.setValue(bg2_hv)
+        self._fp_bg2_hardness_slider.blockSignals(False)
+        self._fp_bg2_hardness_spin.blockSignals(True)
+        self._fp_bg2_hardness_spin.setValue(bg2_hv)
+        self._fp_bg2_hardness_spin.blockSignals(False)
+
+        self._fp_bg2_as_ring_cb.blockSignals(True)
+        self._fp_bg2_as_ring_cb.setChecked(bool(getattr(preset, "bg2_as_ring", False)))
+        self._fp_bg2_as_ring_cb.blockSignals(False)
+
+        # ========== BG3 (third background path) ==========
+        if hasattr(self, "_fp_bg3_container"):
+            self._fp_bg3_container.setEnabled(bg3_on)
+            self._fp_bg3_container.setVisible(preset.bg_enabled and bg3_on)
+
+        if hasattr(self, "_fp_bg3_color_btn"):
+            update_color_btn(self._fp_bg3_color_btn,
+                             QColor(getattr(preset, "bg3_color", "#000000")))
+
+        if hasattr(self, "_fp_bg3_width_slider"):
+            self._fp_bg3_width_slider.blockSignals(True)
+            self._fp_bg3_width_slider.setValue(int(float(getattr(preset, "bg3_width", 11.0)) * 2))
+            self._fp_bg3_width_slider.blockSignals(False)
+        if hasattr(self, "_fp_bg3_width_spin"):
+            self._fp_bg3_width_spin.blockSignals(True)
+            self._fp_bg3_width_spin.setValue(float(getattr(preset, "bg3_width", 11.0)))
+            self._fp_bg3_width_spin.blockSignals(False)
+
+        if hasattr(self, "_fp_bg3_line_type_combo"):
+            self._fp_bg3_line_type_combo.blockSignals(True)
+            self._fp_bg3_line_type_combo.setCurrentText(
+                _LINE_TYPE_REVERSE.get(getattr(preset, "bg3_line_type", "solid"), "Solid")
+            )
+            self._fp_bg3_line_type_combo.blockSignals(False)
+        if hasattr(self, "_fp_bg3_dash_container"):
+            self._fp_bg3_dash_container.setEnabled(
+                getattr(preset, "bg3_line_type", "solid") != "solid"
+            )
+
+        if hasattr(self, "_fp_bg3_dash_slider"):
+            self._fp_bg3_dash_slider.blockSignals(True)
+            self._fp_bg3_dash_slider.setValue(max(1, round(float(getattr(preset, "bg3_dash_length", 6.0)) * 10)))
+            self._fp_bg3_dash_slider.blockSignals(False)
+        if hasattr(self, "_fp_bg3_dash_spin"):
+            self._fp_bg3_dash_spin.blockSignals(True)
+            self._fp_bg3_dash_spin.setValue(float(getattr(preset, "bg3_dash_length", 6.0)))
+            self._fp_bg3_dash_spin.blockSignals(False)
+
+        if hasattr(self, "_fp_bg3_gap_slider"):
+            self._fp_bg3_gap_slider.blockSignals(True)
+            self._fp_bg3_gap_slider.setValue(max(1, round(float(getattr(preset, "bg3_gap_length", 4.0)) * 10)))
+            self._fp_bg3_gap_slider.blockSignals(False)
+        if hasattr(self, "_fp_bg3_gap_spin"):
+            self._fp_bg3_gap_spin.blockSignals(True)
+            self._fp_bg3_gap_spin.setValue(float(getattr(preset, "bg3_gap_length", 4.0)))
+            self._fp_bg3_gap_spin.blockSignals(False)
+
+        if hasattr(self, "_fp_bg3_cap_combo"):
+            self._fp_bg3_cap_combo.blockSignals(True)
+            self._fp_bg3_cap_combo.setCurrentText(
+                _CAP_REVERSE.get(getattr(preset, "bg3_dash_cap", "flat"), "Flat")
+            )
+            self._fp_bg3_cap_combo.blockSignals(False)
+
+        is_bg3_tex = bool(getattr(preset, "bg3_texture_id", ""))
+        if hasattr(self, "_fp_bg3_paint_mode_group"):
+            self._fp_bg3_paint_mode_group.blockSignals(True)
+            btn3 = self._fp_bg3_paint_mode_group.button(1 if is_bg3_tex else 0)
+            if btn3 is not None:
+                btn3.setChecked(True)
+            self._fp_bg3_paint_mode_group.blockSignals(False)
+        if hasattr(self, "_fp_bg3_color_section"):
+            self._fp_bg3_color_section.setVisible(not is_bg3_tex)
+        if hasattr(self, "_fp_bg3_texture_section"):
+            self._fp_bg3_texture_section.setVisible(is_bg3_tex)
+        if is_bg3_tex:
+            if hasattr(self, "_fp_bg3_tex_zoom_slider"):
+                self._fp_bg3_tex_zoom_slider.blockSignals(True)
+                self._fp_bg3_tex_zoom_slider.setValue(int(float(getattr(preset, "bg3_texture_zoom", 1.0)) * 10))
+                self._fp_bg3_tex_zoom_slider.blockSignals(False)
+            if hasattr(self, "_fp_bg3_tex_zoom_spin"):
+                self._fp_bg3_tex_zoom_spin.blockSignals(True)
+                self._fp_bg3_tex_zoom_spin.setValue(float(getattr(preset, "bg3_texture_zoom", 1.0)))
+                self._fp_bg3_tex_zoom_spin.blockSignals(False)
+            if hasattr(self, "_fp_bg3_tex_rotation_slider"):
+                self._fp_bg3_tex_rotation_slider.blockSignals(True)
+                self._fp_bg3_tex_rotation_slider.setValue(int(float(getattr(preset, "bg3_texture_rotation", 0.0))))
+                self._fp_bg3_tex_rotation_slider.blockSignals(False)
+            if hasattr(self, "_fp_bg3_tex_rotation_spin"):
+                self._fp_bg3_tex_rotation_spin.blockSignals(True)
+                self._fp_bg3_tex_rotation_spin.setValue(int(float(getattr(preset, "bg3_texture_rotation", 0.0))))
+                self._fp_bg3_tex_rotation_spin.blockSignals(False)
+            if hasattr(self, "_fp_bg3_tex_rot_buttons"):
+                for btn in self._fp_bg3_tex_rot_buttons:
+                    btn.setChecked(int(btn.text()) == int(float(getattr(preset, "bg3_texture_rotation", 0.0))))
+
+        bg3_op = int(round(float(getattr(preset, "bg3_opacity", 1.0)) * 100))
+        if hasattr(self, "_fp_bg3_opacity_slider"):
+            self._fp_bg3_opacity_slider.blockSignals(True)
+            self._fp_bg3_opacity_slider.setValue(bg3_op)
+            self._fp_bg3_opacity_slider.blockSignals(False)
+        if hasattr(self, "_fp_bg3_opacity_spin"):
+            self._fp_bg3_opacity_spin.blockSignals(True)
+            self._fp_bg3_opacity_spin.setValue(bg3_op)
+            self._fp_bg3_opacity_spin.blockSignals(False)
+
+        bg3_hv = int(round(float(getattr(preset, "bg3_hardness", 1.0)) * 100))
+        if hasattr(self, "_fp_bg3_hardness_slider"):
+            self._fp_bg3_hardness_slider.blockSignals(True)
+            self._fp_bg3_hardness_slider.setValue(bg3_hv)
+            self._fp_bg3_hardness_slider.blockSignals(False)
+        if hasattr(self, "_fp_bg3_hardness_spin"):
+            self._fp_bg3_hardness_spin.blockSignals(True)
+            self._fp_bg3_hardness_spin.setValue(bg3_hv)
+            self._fp_bg3_hardness_spin.blockSignals(False)
+
+        if hasattr(self, "_fp_bg3_as_ring_cb"):
+            self._fp_bg3_as_ring_cb.blockSignals(True)
+            self._fp_bg3_as_ring_cb.setChecked(bool(getattr(preset, "bg3_as_ring", False)))
+            self._fp_bg3_as_ring_cb.blockSignals(False)
+
         self._fp_update_preview()
 
     def _fp_on_save(self) -> None:
@@ -2356,15 +4712,15 @@ class FreeformPathOptions:
 
     def _on_shadow_opacity_slider(self, val: int) -> None:
         self._shadow_opacity_spin.blockSignals(True)
-        self._shadow_opacity_spin.setValue(val / 100.0)
+        self._shadow_opacity_spin.setValue(val)
         self._shadow_opacity_spin.blockSignals(False)
         self._apply_layer_effect(shadow_opacity=val / 100.0)
 
-    def _on_shadow_opacity_spin(self, val: float) -> None:
+    def _on_shadow_opacity_spin(self, val: int) -> None:
         self._shadow_opacity_slider.blockSignals(True)
-        self._shadow_opacity_slider.setValue(int(val * 100))
+        self._shadow_opacity_slider.setValue(val)
         self._shadow_opacity_slider.blockSignals(False)
-        self._apply_layer_effect(shadow_opacity=val)
+        self._apply_layer_effect(shadow_opacity=val / 100.0)
 
     def _on_shadow_angle_slider(self, val: int) -> None:
         self._shadow_angle_spin.blockSignals(True)
@@ -2413,3 +4769,302 @@ class FreeformPathOptions:
         self._shadow_size_slider.setValue(int(val))
         self._shadow_size_slider.blockSignals(False)
         self._apply_layer_effect(shadow_size=val)
+
+    # ------------------------------------------------------------------
+    # Layer-level Bevel && Emboss / Structure
+    # ------------------------------------------------------------------
+
+    def _fp_slider_spin_row(
+        self, parent_layout, label, s_min, s_max, s_val,
+        sp_min, sp_max, sp_step, sp_decimals, sp_val,
+        on_slider, on_spin, suffix: str = "",
+    ):
+        """Add a labelled slider + spin row — label inline with slider/spin
+        (same compact layout as the Draw layer's Bevel group).  Returns
+        (slider, spin)."""
+        row = QHBoxLayout()
+        row.addWidget(QLabel(label))
+        slider = QSlider(Qt.Orientation.Horizontal)
+        slider.setRange(s_min, s_max)
+        slider.setValue(s_val)
+        slider.valueChanged.connect(on_slider)
+        row.addWidget(slider, 1)
+        if sp_decimals == 0:
+            spin = QSpinBox()
+            spin.setRange(int(sp_min), int(sp_max))
+            spin.setValue(int(sp_val))
+        else:
+            spin = QDoubleSpinBox()
+            spin.setRange(float(sp_min), float(sp_max))
+            spin.setSingleStep(float(sp_step))
+            spin.setDecimals(int(sp_decimals))
+            spin.setValue(float(sp_val))
+        if suffix:
+            spin.setSuffix(suffix)
+        spin.setFixedWidth(65)
+        spin.valueChanged.connect(on_spin)
+        row.addWidget(spin)
+        parent_layout.addLayout(row)
+        return slider, spin
+
+    def _build_fp_bevel_group(self, parent_layout) -> None:
+        layer = self._get_layer()
+        box = QGroupBox("Bevel && Emboss")
+        gl = QVBoxLayout(box)
+        gl.setContentsMargins(6, 4, 6, 4)
+        gl.setSpacing(4)
+
+        self._fp_bevel_cb = QCheckBox("Enable Bevel")
+        self._fp_bevel_cb.setToolTip("Add a bevel & emboss lighting effect to the path layer")
+        self._fp_bevel_cb.setChecked(layer.bevel_enabled if layer else False)
+        self._fp_bevel_cb.toggled.connect(self._on_fp_bevel_toggled)
+        gl.addWidget(self._fp_bevel_cb)
+
+        self._fp_bevel_container = QWidget()
+        bc = QVBoxLayout(self._fp_bevel_container)
+        bc.setContentsMargins(0, 0, 0, 0)
+
+        self._fp_bevel_angle_slider, self._fp_bevel_angle_spin = self._fp_slider_spin_row(
+            bc, "Angle:", 0, 360, int(layer.bevel_angle if layer else 120),
+            0, 360, 1, 0, int(layer.bevel_angle if layer else 120),
+            self._on_fp_bevel_angle_slider, self._on_fp_bevel_angle_spin, suffix="°")
+        self._fp_bevel_angle_slider.setToolTip("Light source angle for the bevel effect (0° – 360°)")
+        self._fp_bevel_angle_spin.setToolTip("Light source angle for the bevel effect (0° – 360°)")
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Type:"))
+        self._fp_bevel_type_combo = QComboBox()
+        self._fp_bevel_type_combo.addItems(["Inner", "Outer"])
+        self._fp_bevel_type_combo.setCurrentText(
+            "Outer" if (layer and layer.bevel_type == "outer") else "Inner")
+        self._fp_bevel_type_combo.setToolTip("Inner: highlights inside the path edges; Outer: highlights outside")
+        self._fp_bevel_type_combo.currentTextChanged.connect(self._on_fp_bevel_type)
+        row.addWidget(self._fp_bevel_type_combo, 1)
+        bc.addLayout(row)
+
+        self._fp_bevel_size_slider, self._fp_bevel_size_spin = self._fp_slider_spin_row(
+            bc, "Size:", 1, 100, int((layer.bevel_size if layer else 3.0) * 2),
+            0.5, 50.0, 0.5, 1, layer.bevel_size if layer else 3.0,
+            self._on_fp_bevel_size_slider, self._on_fp_bevel_size_spin)
+        self._fp_bevel_size_slider.setToolTip("Bevel highlight/shadow band width in px (0.5 – 50.0)")
+        self._fp_bevel_size_spin.setToolTip("Bevel highlight/shadow band width in px (0.5 – 50.0)")
+        self._fp_bevel_depth_slider, self._fp_bevel_depth_spin = self._fp_slider_spin_row(
+            bc, "Depth:", 0, 100, int((layer.bevel_depth if layer else 0.5) * 100),
+            0.0, 1.0, 0.05, 2, layer.bevel_depth if layer else 0.5,
+            self._on_fp_bevel_depth_slider, self._on_fp_bevel_depth_spin)
+        self._fp_bevel_depth_slider.setToolTip("Bevel effect intensity (0.0 – 1.0)")
+        self._fp_bevel_depth_spin.setToolTip("Bevel effect intensity (0.0 – 1.0)")
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Highlight:"))
+        self._fp_bevel_hl_btn = QPushButton()
+        self._fp_bevel_hl_btn.setFixedSize(40, 25)
+        self._fp_bevel_hl_btn.setToolTip("Click to pick the bevel highlight color")
+        update_color_btn(
+            self._fp_bevel_hl_btn,
+            QColor(layer.bevel_highlight_color if layer else "#ffffff"),
+        )
+        self._fp_bevel_hl_btn.clicked.connect(self._on_fp_bevel_hl_color)
+        row.addWidget(self._fp_bevel_hl_btn)
+        self._fp_bevel_hl_opacity = QSpinBox()
+        self._fp_bevel_hl_opacity.setRange(0, 100)
+        self._fp_bevel_hl_opacity.setSuffix("%")
+        self._fp_bevel_hl_opacity.setFixedWidth(65)
+        self._fp_bevel_hl_opacity.setValue(int(round((layer.bevel_highlight_opacity if layer else 0.75) * 100)))
+        self._fp_bevel_hl_opacity.setToolTip("Bevel highlight opacity (0 – 100%)")
+        self._fp_bevel_hl_opacity.valueChanged.connect(self._on_fp_bevel_hl_opacity)
+        row.addWidget(self._fp_bevel_hl_opacity)
+        row.addStretch()
+        bc.addLayout(row)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Shadow:"))
+        self._fp_bevel_sh_btn = QPushButton()
+        self._fp_bevel_sh_btn.setFixedSize(40, 25)
+        self._fp_bevel_sh_btn.setToolTip("Click to pick the bevel shadow color")
+        update_color_btn(
+            self._fp_bevel_sh_btn,
+            QColor(layer.bevel_shadow_color if layer else "#000000"),
+        )
+        self._fp_bevel_sh_btn.clicked.connect(self._on_fp_bevel_sh_color)
+        row.addWidget(self._fp_bevel_sh_btn)
+        self._fp_bevel_sh_opacity = QSpinBox()
+        self._fp_bevel_sh_opacity.setRange(0, 100)
+        self._fp_bevel_sh_opacity.setSuffix("%")
+        self._fp_bevel_sh_opacity.setFixedWidth(65)
+        self._fp_bevel_sh_opacity.setValue(int(round((layer.bevel_shadow_opacity if layer else 0.75) * 100)))
+        self._fp_bevel_sh_opacity.setToolTip("Bevel shadow opacity (0 – 100%)")
+        self._fp_bevel_sh_opacity.valueChanged.connect(self._on_fp_bevel_sh_opacity)
+        row.addWidget(self._fp_bevel_sh_opacity)
+        row.addStretch()
+        bc.addLayout(row)
+
+        gl.addWidget(self._fp_bevel_container)
+        self._fp_bevel_container.setEnabled(layer.bevel_enabled if layer else False)
+
+        # --- Structure sub-section ---
+        self._fp_struct_cb = QCheckBox("Enable Structure")
+        self._fp_struct_cb.setToolTip("Overlay a texture as a surface structure on the bevel effect")
+        self._fp_struct_cb.setChecked(layer.structure_enabled if layer else False)
+        self._fp_struct_cb.toggled.connect(self._on_fp_struct_toggled)
+        gl.addWidget(self._fp_struct_cb)
+
+        self._fp_struct_container = QWidget()
+        stc = QVBoxLayout(self._fp_struct_container)
+        stc.setContentsMargins(0, 0, 0, 0)
+
+        tex_row = QHBoxLayout()
+        tex_row.addWidget(QLabel("Texture:"))
+        self._fp_struct_tex_combo = QComboBox()
+        self._fp_struct_tex_combo.setMinimumWidth(100)
+        self._fp_struct_tex_combo.setToolTip("Choose a texture to use as the surface structure pattern")
+        self._refresh_fp_struct_tex_combo(layer)
+        self._fp_struct_tex_combo.currentIndexChanged.connect(self._on_fp_struct_tex_changed)
+        tex_row.addWidget(self._fp_struct_tex_combo, 1)
+        stc.addLayout(tex_row)
+
+        self._fp_struct_scale_slider, self._fp_struct_scale_spin = self._fp_slider_spin_row(
+            stc, "Scale:", 10, 1000, int((layer.structure_scale if layer else 1.0) * 100),
+            0.1, 10.0, 0.1, 2, layer.structure_scale if layer else 1.0,
+            self._on_fp_struct_scale_slider, self._on_fp_struct_scale_spin)
+        self._fp_struct_scale_slider.setToolTip("Scale of the structure texture (0.1x – 10.0x)")
+        self._fp_struct_scale_spin.setToolTip("Scale of the structure texture (0.1x – 10.0x)")
+        self._fp_struct_depth_slider, self._fp_struct_depth_spin = self._fp_slider_spin_row(
+            stc, "Depth:", 0, 100, int(layer.structure_depth if layer else 50),
+            0, 100, 1, 0, int(layer.structure_depth if layer else 50),
+            self._on_fp_struct_depth_slider, self._on_fp_struct_depth_spin)
+        self._fp_struct_depth_slider.setToolTip("How strongly the structure texture modulates the bevel (0 – 100)")
+        self._fp_struct_depth_spin.setToolTip("How strongly the structure texture modulates the bevel (0 – 100)")
+
+        self._fp_struct_invert_cb = QCheckBox("Invert")
+        self._fp_struct_invert_cb.setToolTip("Invert the structure texture (swap light and dark regions)")
+        self._fp_struct_invert_cb.setChecked(layer.structure_invert if layer else False)
+        self._fp_struct_invert_cb.toggled.connect(self._on_fp_struct_invert)
+        stc.addWidget(self._fp_struct_invert_cb)
+
+        gl.addWidget(self._fp_struct_container)
+        self._fp_struct_container.setEnabled(layer.structure_enabled if layer else False)
+
+        parent_layout.addWidget(box)
+
+    def _refresh_fp_struct_tex_combo(self, layer) -> None:
+        from app.io.texture_library import load_catalog
+        self._fp_struct_tex_combo.blockSignals(True)
+        self._fp_struct_tex_combo.clear()
+        self._fp_struct_tex_combo.addItem("(None)", "")
+        catalog = load_catalog()
+        current_id = (layer.structure_texture_id if layer else None) or ""
+        sel_idx = 0
+        for i, tex in enumerate(catalog.textures, start=1):
+            self._fp_struct_tex_combo.addItem(tex.display_name, tex.id)
+            if tex.id == current_id:
+                sel_idx = i
+        self._fp_struct_tex_combo.setCurrentIndex(sel_idx)
+        self._fp_struct_tex_combo.blockSignals(False)
+
+    # --- Bevel handlers ---
+    def _on_fp_bevel_toggled(self, checked):
+        self._fp_bevel_container.setEnabled(checked)
+        self._apply_layer_effect(bevel_enabled=bool(checked))
+
+    def _on_fp_bevel_type(self, text):
+        self._apply_layer_effect(bevel_type="outer" if text == "Outer" else "inner")
+
+    def _on_fp_bevel_angle_slider(self, v):
+        self._fp_bevel_angle_spin.blockSignals(True)
+        self._fp_bevel_angle_spin.setValue(int(v))
+        self._fp_bevel_angle_spin.blockSignals(False)
+        self._apply_layer_effect(bevel_angle=float(v))
+
+    def _on_fp_bevel_angle_spin(self, v):
+        self._fp_bevel_angle_slider.blockSignals(True)
+        self._fp_bevel_angle_slider.setValue(int(v))
+        self._fp_bevel_angle_slider.blockSignals(False)
+        self._apply_layer_effect(bevel_angle=float(v))
+
+    def _on_fp_bevel_size_slider(self, v):
+        val = v / 2.0
+        self._fp_bevel_size_spin.blockSignals(True)
+        self._fp_bevel_size_spin.setValue(val)
+        self._fp_bevel_size_spin.blockSignals(False)
+        self._apply_layer_effect(bevel_size=val)
+
+    def _on_fp_bevel_size_spin(self, v):
+        self._fp_bevel_size_slider.blockSignals(True)
+        self._fp_bevel_size_slider.setValue(int(v * 2))
+        self._fp_bevel_size_slider.blockSignals(False)
+        self._apply_layer_effect(bevel_size=float(v))
+
+    def _on_fp_bevel_depth_slider(self, v):
+        val = v / 100.0
+        self._fp_bevel_depth_spin.blockSignals(True)
+        self._fp_bevel_depth_spin.setValue(val)
+        self._fp_bevel_depth_spin.blockSignals(False)
+        self._apply_layer_effect(bevel_depth=val)
+
+    def _on_fp_bevel_depth_spin(self, v):
+        self._fp_bevel_depth_slider.blockSignals(True)
+        self._fp_bevel_depth_slider.setValue(int(v * 100))
+        self._fp_bevel_depth_slider.blockSignals(False)
+        self._apply_layer_effect(bevel_depth=float(v))
+
+    def _on_fp_bevel_hl_color(self):
+        layer = self._get_layer()
+        if layer is None:
+            return
+        c = QColorDialog.getColor(QColor(layer.bevel_highlight_color), self.dock, "Highlight")
+        if c.isValid():
+            update_color_btn(self._fp_bevel_hl_btn, c)
+            self._apply_layer_effect(bevel_highlight_color=c.name())
+
+    def _on_fp_bevel_hl_opacity(self, v: int):
+        self._apply_layer_effect(bevel_highlight_opacity=v / 100.0)
+
+    def _on_fp_bevel_sh_color(self):
+        layer = self._get_layer()
+        if layer is None:
+            return
+        c = QColorDialog.getColor(QColor(layer.bevel_shadow_color), self.dock, "Shadow Color")
+        if c.isValid():
+            update_color_btn(self._fp_bevel_sh_btn, c)
+            self._apply_layer_effect(bevel_shadow_color=c.name())
+
+    def _on_fp_bevel_sh_opacity(self, v: int):
+        self._apply_layer_effect(bevel_shadow_opacity=v / 100.0)
+
+    # --- Structure handlers ---
+    def _on_fp_struct_toggled(self, checked):
+        self._fp_struct_container.setEnabled(checked)
+        self._apply_layer_effect(structure_enabled=bool(checked))
+
+    def _on_fp_struct_tex_changed(self, idx: int):
+        tex_id = self._fp_struct_tex_combo.itemData(idx) or ""
+        self._apply_layer_effect(structure_texture_id=tex_id or None)
+
+    def _on_fp_struct_scale_slider(self, v):
+        val = v / 100.0
+        self._fp_struct_scale_spin.blockSignals(True)
+        self._fp_struct_scale_spin.setValue(val)
+        self._fp_struct_scale_spin.blockSignals(False)
+        self._apply_layer_effect(structure_scale=val)
+
+    def _on_fp_struct_scale_spin(self, v):
+        self._fp_struct_scale_slider.blockSignals(True)
+        self._fp_struct_scale_slider.setValue(int(v * 100))
+        self._fp_struct_scale_slider.blockSignals(False)
+        self._apply_layer_effect(structure_scale=float(v))
+
+    def _on_fp_struct_depth_slider(self, v):
+        self._fp_struct_depth_spin.blockSignals(True)
+        self._fp_struct_depth_spin.setValue(int(v))
+        self._fp_struct_depth_spin.blockSignals(False)
+        self._apply_layer_effect(structure_depth=float(v))
+
+    def _on_fp_struct_depth_spin(self, v):
+        self._fp_struct_depth_slider.blockSignals(True)
+        self._fp_struct_depth_slider.setValue(int(v))
+        self._fp_struct_depth_slider.blockSignals(False)
+        self._apply_layer_effect(structure_depth=float(v))
+
+    def _on_fp_struct_invert(self, checked):
+        self._apply_layer_effect(structure_invert=bool(checked))
