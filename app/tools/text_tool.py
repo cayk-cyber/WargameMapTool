@@ -32,10 +32,15 @@ _HANDLE_HIT_RADIUS_PX = 10.0
 
 
 class TextTool(Tool):
+    # Clipboard shared across TextTool instances
+    _clipboard: TextObject | None = None
+
     def __init__(self, project: Project, command_stack: CommandStack):
         self._project = project
         self._command_stack = command_stack
         self.mode: str = "place"  # "place" or "select"
+        self._pre_select_mode: str = "place"
+        self._mode_changed_cb = None  # type: ignore[assignment]
 
         # Text placement settings (used when creating new text objects)
         self.pending_text: str = "Text"
@@ -48,10 +53,17 @@ class TextTool(Tool):
         self.alignment: str = "left"  # "left", "center", "right"
         self.opacity: float = 1.0
         self.rotation: float = 0.0
+        self.bend: float = 0.0
         self.outline: bool = False
         self.outline_color: str = "#ffffff"
         self.outline_width: float = 1.0
         self.over_grid: bool = False
+
+        # When True, every placement in "place" mode opens a small dialog
+        # asking for the text content.  The dialog's line edit is
+        # auto-focused so the user can start typing immediately; Enter /
+        # Apply confirms, Esc cancels the placement.
+        self.open_content_on_placement: bool = False
 
         # Selection change callback
         self.on_selection_changed = None
@@ -93,6 +105,7 @@ class TextTool(Tool):
         self.outline_color = "#ffffff"
         self.outline_width = 1.0
         self.over_grid = False
+        self.open_content_on_placement = False
         self._selected = None
         self._interaction = None
 
@@ -136,6 +149,7 @@ class TextTool(Tool):
             alignment=self.alignment,
             opacity=self.opacity,
             rotation=self.rotation,
+            bend=self.bend,
             outline=self.outline,
             outline_color=self.outline_color,
             outline_width=self.outline_width,
@@ -263,6 +277,21 @@ class TextTool(Tool):
                     world_pos, hex_coord, allow_border_zone=True
                 ):
                     return
+                # Optional per-placement prompt.  QInputDialog's line edit
+                # is auto-focused, so the user can type immediately.
+                if self.open_content_on_placement:
+                    text, ok = QInputDialog.getText(
+                        None,
+                        "Place Text",
+                        "Content:",
+                        text=self.pending_text,
+                    )
+                    if not ok:
+                        return
+                    text = text.strip()
+                    if not text:
+                        return
+                    self.pending_text = text
                 if not self.pending_text:
                     return
                 obj = self._make_preview_object(wx, wy)
@@ -276,6 +305,14 @@ class TextTool(Tool):
         else:
             # Select mode
             if event.button() == Qt.MouseButton.RightButton:
+                # Right-click deletes text under cursor (same as Place mode)
+                hit = layer.hit_test(wx, wy)
+                if hit:
+                    cmd = RemoveTextCommand(layer, hit)
+                    self._command_stack.execute(cmd)
+                    if self._selected and self._selected.id == hit.id:
+                        self._selected = None
+                        self._notify_selection()
                 return
             if event.button() != Qt.MouseButton.LeftButton:
                 return
@@ -393,16 +430,74 @@ class TextTool(Tool):
         self._interaction = None
 
     def key_press(self, event: QKeyEvent) -> None:
-        if event.key() == Qt.Key.Key_Delete and self._selected:
+        key = event.key()
+        mods = event.modifiers()
+        ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+        shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+
+        # V = toggle select mode
+        if key == Qt.Key.Key_V and not ctrl and not shift:
+            if self.mode == "select":
+                self.mode = self._pre_select_mode
+            else:
+                self._pre_select_mode = self.mode
+                self.mode = "select"
+            if self._mode_changed_cb is not None:
+                self._mode_changed_cb()
+            return
+
+        # Ctrl+C / Ctrl+V
+        if ctrl and key == Qt.Key.Key_C and self._selected:
+            import copy as _copy
+            cb = _copy.copy(self._selected)
+            import uuid as _uuid
+            cb.id = str(_uuid.uuid4())
+            TextTool._clipboard = cb
+            return
+        if ctrl and key == Qt.Key.Key_V and TextTool._clipboard is not None:
+            layer = self._get_active_text_layer()
+            if layer is not None:
+                import copy as _copy
+                import uuid as _uuid
+                pasted = _copy.copy(TextTool._clipboard)
+                pasted.id = str(_uuid.uuid4())
+                pasted.x = TextTool._clipboard.x + 15.0
+                pasted.y = TextTool._clipboard.y + 15.0
+                cmd = PlaceTextCommand(layer, pasted)
+                self._command_stack.execute(cmd)
+                self._selected = pasted
+                self._notify_selection()
+                TextTool._clipboard = pasted
+            return
+
+        # Arrow nudge
+        if self._selected and self.mode == "select" and key in (
+            Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down,
+        ):
+            step = 10.0 if shift else 1.0
+            dx = (-step if key == Qt.Key.Key_Left else
+                  step if key == Qt.Key.Key_Right else 0.0)
+            dy = (-step if key == Qt.Key.Key_Up else
+                  step if key == Qt.Key.Key_Down else 0.0)
+            layer = self._get_active_text_layer()
+            if layer is not None:
+                cmd = MoveTextCommand(
+                    layer, self._selected,
+                    self._selected.x + dx, self._selected.y + dy,
+                )
+                self._command_stack.execute(cmd)
+            return
+
+        if key == Qt.Key.Key_Delete and self._selected:
             layer = self._get_active_text_layer()
             if layer:
                 cmd = RemoveTextCommand(layer, self._selected)
                 self._command_stack.execute(cmd)
                 self._selected = None
                 self._notify_selection()
-        elif event.key() == Qt.Key.Key_F4 and self._selected:
+        elif key == Qt.Key.Key_F4 and self._selected:
             self._edit_text_dialog()
-        elif event.key() == Qt.Key.Key_Escape:
+        elif key == Qt.Key.Key_Escape:
             self._selected = None
             self._notify_selection()
 

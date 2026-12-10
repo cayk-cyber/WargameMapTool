@@ -9,7 +9,7 @@ from PySide6.QtGui import QColor
 from app.commands.command import Command
 from app.hex.hex_math import Hex, hex_edge_key
 from app.io.hexside_preset_manager import HexsidePreset
-from app.layers.fill_layer import FillLayer, HexTexture
+from app.layers.fill_layer import FillLayer, GrungeFill, HexTexture
 from app.layers.hexside_layer import HexsideLayer
 from app.layers.layer_stack import LayerStack
 from app.models.hexside_object import HexsideObject
@@ -34,6 +34,7 @@ class RandomMapCommand(Command):
         edge_borders: list[tuple[Hex, Hex, QColor, str | None]] | None = None,
         texture_layers: list[tuple[str, dict[Hex, HexTexture]]] | None = None,
         texture_zoom: float = 1.0,
+        grunge_layers: list[tuple[str, dict[Hex, GrungeFill]]] | None = None,
     ):
         self._fill_layer = fill_layer
         self._layer_stack = layer_stack
@@ -43,6 +44,10 @@ class RandomMapCommand(Command):
         self._edge_borders = list(edge_borders) if edge_borders else []
         self._texture_layers = list(texture_layers) if texture_layers else []
         self._texture_zoom = texture_zoom
+        # Optional per-role Grunge FillLayers (one layer per role).
+        # Supersedes the hexside Edges layer when both would be produced —
+        # the dialog ensures only one of the two is populated.
+        self._grunge_layers = list(grunge_layers) if grunge_layers else []
 
         # Snapshots (populated on first execute)
         self._old_fills: dict[Hex, QColor] = {}
@@ -93,6 +98,15 @@ class RandomMapCommand(Command):
             edge_layer.mark_dirty()
             self._layer_stack.add_layer(edge_layer)
             self._created_layers.append(edge_layer)
+
+        # Create per-role Grunge FillLayers (alternative to Edges hexside)
+        for layer_name, grunge_fills in self._grunge_layers:
+            g_layer = FillLayer(layer_name)
+            for h, gf in grunge_fills.items():
+                g_layer.grunges[h] = gf
+            g_layer.mark_dirty()
+            self._layer_stack.add_layer(g_layer)
+            self._created_layers.append(g_layer)
 
         # Create river layer (added last = on top)
         if self._river_edges:

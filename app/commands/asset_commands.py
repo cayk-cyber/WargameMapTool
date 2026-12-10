@@ -74,6 +74,28 @@ class MoveAssetCommand(Command):
         return "Move asset"
 
 
+class SetAssetOverGridCommand(Command):
+    """Toggle draw_over_grid on a single asset."""
+
+    def __init__(self, layer: AssetLayer, asset: AssetObject, new_value: bool):
+        self._layer = layer
+        self._asset = asset
+        self._new = bool(new_value)
+        self._old = bool(asset.draw_over_grid)
+
+    def execute(self) -> None:
+        self._asset.draw_over_grid = self._new
+        self._layer.notify_over_grid_changed()
+
+    def undo(self) -> None:
+        self._asset.draw_over_grid = self._old
+        self._layer.notify_over_grid_changed()
+
+    @property
+    def description(self) -> str:
+        return "Asset: Draw over Grid"
+
+
 class TransformAssetCommand(Command):
     def __init__(
         self,

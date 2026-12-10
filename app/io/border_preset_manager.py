@@ -20,16 +20,31 @@ class BorderPreset:
     element_size: float = 4.0
     gap_size: float = 4.0
     dash_cap: str = "round"
+    opacity: float = 1.0
     outline: bool = False
     outline_color: str = "#000000"
     outline_width: float = 1.0
+    outline_opacity: float = 1.0
     offset: float = 0.0
+    hatch_rotation: float = 45.0
+    element_count: int = 0
+    include_corners: bool = True
+    # --- Layer-level drop shadow ---
+    shadow_enabled: bool = False
+    shadow_type: str = "outer"
+    shadow_color: str = "#000000"
+    shadow_opacity: float = 0.5
+    shadow_angle: float = 120.0
+    shadow_distance: float = 5.0
+    shadow_spread: float = 0.0
+    shadow_size: float = 5.0
 
     def serialize(self) -> dict:
         return {
             "name": self.name,
             "color": self.color,
             "width": self.width,
+            "opacity": self.opacity,
             "line_type": self.line_type,
             "element_size": self.element_size,
             "gap_size": self.gap_size,
@@ -37,7 +52,19 @@ class BorderPreset:
             "outline": self.outline,
             "outline_color": self.outline_color,
             "outline_width": self.outline_width,
+            "outline_opacity": self.outline_opacity,
             "offset": self.offset,
+            "hatch_rotation": self.hatch_rotation,
+            "element_count": int(self.element_count),
+            "include_corners": bool(self.include_corners),
+            "shadow_enabled": self.shadow_enabled,
+            "shadow_type": self.shadow_type,
+            "shadow_color": self.shadow_color,
+            "shadow_opacity": self.shadow_opacity,
+            "shadow_angle": self.shadow_angle,
+            "shadow_distance": self.shadow_distance,
+            "shadow_spread": self.shadow_spread,
+            "shadow_size": self.shadow_size,
         }
 
     @classmethod
@@ -46,6 +73,7 @@ class BorderPreset:
             name=data.get("name", "Unnamed"),
             color=data.get("color", "#000000"),
             width=data.get("width", 3.0),
+            opacity=float(data.get("opacity", 1.0)),
             line_type={"lined": "dashed"}.get(
                 data.get("line_type", "solid"),
                 data.get("line_type", "solid"),
@@ -56,7 +84,19 @@ class BorderPreset:
             outline=data.get("outline", False),
             outline_color=data.get("outline_color", "#000000"),
             outline_width=data.get("outline_width", 1.0),
+            outline_opacity=float(data.get("outline_opacity", 1.0)),
             offset=data.get("offset", 0.0),
+            hatch_rotation=float(data.get("hatch_rotation", 45.0)),
+            element_count=int(data.get("element_count", 0)),
+            include_corners=bool(data.get("include_corners", True)),
+            shadow_enabled=bool(data.get("shadow_enabled", False)),
+            shadow_type=data.get("shadow_type", "outer"),
+            shadow_color=data.get("shadow_color", "#000000"),
+            shadow_opacity=float(data.get("shadow_opacity", 0.5)),
+            shadow_angle=float(data.get("shadow_angle", 120.0)),
+            shadow_distance=float(data.get("shadow_distance", 5.0)),
+            shadow_spread=float(data.get("shadow_spread", 0.0)),
+            shadow_size=float(data.get("shadow_size", 5.0)),
         )
 
 

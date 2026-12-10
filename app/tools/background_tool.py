@@ -158,10 +158,32 @@ class BackgroundTool(Tool):
         self._drag_start_world: QPointF | None = None
         self._drag_start_offset_x: float = 0.0
         self._drag_start_offset_y: float = 0.0
+        # Snapshot of morph_corners at drag start, so a Move drag can
+        # translate a persisted warp alongside offset_x/y.  None when no
+        # custom warp was active at press time.
+        self._drag_start_morph_corners: list[tuple[float, float]] | None = None
         self.locked = False
 
         # Edit state
-        self.edit_mode: str = "move"       # "move" | "paint" | "color_select"
+        self.edit_mode: str = "move"       # "move" | "paint" | "color_select" | "morph"
+        # Remember the pre-erase mode so a second press of E returns us there.
+        self._pre_erase_mode: str = "move"
+        self._mode_changed_cb = None  # type: ignore[assignment]
+        # Morph (corner-warp) drag state.
+        # ``_morph_drag_kind`` is "edge" (axis-aligned stretch) or "corner"
+        # (free 2-D drag of one single corner — produces a true projective
+        # warp).  ``_morph_drag_idx`` indexes the matching handle set
+        # (0..3 for both edges and corners).
+        self._morph_drag_kind: str = ""
+        self._morph_drag_idx: int = -1
+        self._morph_drag_start_world: QPointF | None = None
+        self._morph_drag_start_corners: list[tuple[float, float]] | None = None
+        # Hover-driven cursor feedback in morph mode.
+        self._morph_hover_kind: str = ""   # "edge" | "corner" | ""
+        self._morph_hover_idx: int = -1
+        # Main-window wires this to ``tool_manager.notify_cursor_changed``
+        # so the canvas re-queries ``cursor`` after a hover-handle change.
+        self.on_cursor_hint_changed = None  # type: ignore[assignment]
         self.paint_color: QColor = QColor(Qt.GlobalColor.white)
         self.paint_brush_size: int = 15    # radius in image pixels
 
@@ -179,6 +201,11 @@ class BackgroundTool(Tool):
 
         # Erase mode state
         self.erase_brush_size: float = 20.0   # world units
+        # Eraser hardness 0..1 — 1.0 = sharp circular edge, 0.0 = full
+        # radial soft-falloff.  Honoured by the world-mask erase path
+        # (tile mode + any new stroke).  Legacy image-pixel erase always
+        # behaves as 1.0.
+        self.erase_hardness: float = 1.0
         self._erasing: bool = False
         self._erase_command: PaintBrushCommand | None = None
         self._last_erase_pos: QPointF | None = None
@@ -205,6 +232,20 @@ class BackgroundTool(Tool):
         self._on_selection_changed: callable | None = None
         self._on_erase_size_changed: callable | None = None
 
+        # Define-hexgrid picker state
+        self.defining_hexgrid: bool = False
+        self._hex_points: list[QPointF] = []  # world coords of clicked corners
+        # Callback: (center_world, radius_world, orientation) -> None
+        self.on_hexgrid_defined: callable | None = None
+        # Callback: () -> None, fired when picker is cancelled (Escape or
+        # programmatic cancel) so UI can un-check the toggle button.
+        self.on_hexgrid_cancelled: callable | None = None
+
+        # Snap image translation so a chosen image-hex-center lands on the
+        # nearest app-hex center after each drag.  Requires the image scale
+        # to have been fitted first (via Define Hexgrid).
+        self.snap_image_to_hex: bool = False
+
     def reset_to_defaults(self) -> None:
         """Reset all user-facing settings to constructor defaults."""
         self.locked = False
@@ -219,11 +260,144 @@ class BackgroundTool(Tool):
 
     @property
     def cursor(self) -> Qt.CursorShape:
+        if self.defining_hexgrid:
+            return Qt.CursorShape.CrossCursor
         if self.edit_mode == "move":
             if self.locked:
                 return Qt.CursorShape.ArrowCursor
             return Qt.CursorShape.OpenHandCursor
+        if self.edit_mode == "morph":
+            # Hover-driven cursor feedback.
+            if self._morph_hover_kind == "corner":
+                # Corners 0 (TL) and 2 (BR) resize along the ↘ ↖ diagonal;
+                # 1 (TR) and 3 (BL) along the ↗ ↙ diagonal.
+                if self._morph_hover_idx in (0, 2):
+                    return Qt.CursorShape.SizeFDiagCursor
+                if self._morph_hover_idx in (1, 3):
+                    return Qt.CursorShape.SizeBDiagCursor
+            if self._morph_hover_kind == "edge":
+                # Edges 0 / 2 are top / bottom (vertical stretch); 1 / 3 are
+                # right / left (horizontal stretch).
+                if self._morph_hover_idx in (0, 2):
+                    return Qt.CursorShape.SizeVerCursor
+                if self._morph_hover_idx in (1, 3):
+                    return Qt.CursorShape.SizeHorCursor
+            return Qt.CursorShape.CrossCursor
         return Qt.CursorShape.CrossCursor
+
+    # ------------------------------------------------------------------
+    # Define-Hexgrid picker
+    # ------------------------------------------------------------------
+
+    def start_define_hexgrid(self) -> None:
+        """Enter hex-corner picking mode.  User clicks 3 corners of a hex on the image."""
+        self.defining_hexgrid = True
+        self._hex_points = []
+
+    def cancel_define_hexgrid(self) -> None:
+        """Exit picking mode without applying. Notifies the UI callback."""
+        was_defining = self.defining_hexgrid
+        self.defining_hexgrid = False
+        self._hex_points = []
+        if was_defining and self.on_hexgrid_cancelled is not None:
+            self.on_hexgrid_cancelled()
+
+    @staticmethod
+    def _circumcircle(p0: QPointF, p1: QPointF, p2: QPointF) -> tuple[QPointF, float] | None:
+        """Return (center, radius) of the circle through 3 non-collinear points."""
+        ax, ay = p0.x(), p0.y()
+        bx, by = p1.x(), p1.y()
+        cx, cy = p2.x(), p2.y()
+        d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+        if abs(d) < 1e-9:
+            return None  # collinear
+        ux = ((ax * ax + ay * ay) * (by - cy)
+              + (bx * bx + by * by) * (cy - ay)
+              + (cx * cx + cy * cy) * (ay - by)) / d
+        uy = ((ax * ax + ay * ay) * (cx - bx)
+              + (bx * bx + by * by) * (ax - cx)
+              + (cx * cx + cy * cy) * (bx - ax)) / d
+        center = QPointF(ux, uy)
+        r = ((ax - ux) ** 2 + (ay - uy) ** 2) ** 0.5
+        return center, r
+
+    def _snap_image_offset(self) -> bool:
+        """Snap the image so its hex-anchor pixel lands on the nearest map
+        hex center.
+
+        Requires ``bg_layer.hex_anchor_px`` (set by Define Hexgrid).  Returns
+        True when a snap was applied, False when there is no anchor or the
+        image is already aligned.
+        """
+        bg_layer = self.find_background_layer()
+        if bg_layer is None or not bg_layer.has_image():
+            return False
+        anchor = bg_layer.hex_anchor_px
+        if anchor is None:
+            return False
+        from app.hex.hex_math import hex_to_pixel, pixel_to_hex
+        cfg = self._project.grid_config
+        layout = cfg.create_layout()
+        # World position of the image's hex-anchor pixel at the current
+        # scale + offset.
+        ox, oy = float(bg_layer.offset_x), float(bg_layer.offset_y)
+        scale = float(bg_layer.scale)
+        ax, ay = float(anchor[0]), float(anchor[1])
+        world_ax = ox + ax * scale
+        world_ay = oy + ay * scale
+        # Nearest map hex center to the anchor's current world position.
+        nearest = pixel_to_hex(layout, world_ax, world_ay)
+        tcx, tcy = hex_to_pixel(layout, nearest)
+        # Shift offset so anchor lands on tcx, tcy.
+        new_ox = tcx - ax * scale
+        new_oy = tcy - ay * scale
+        if abs(new_ox - ox) < 1e-6 and abs(new_oy - oy) < 1e-6:
+            return False
+        bg_layer.offset_x = new_ox
+        bg_layer.offset_y = new_oy
+        bg_layer.mark_dirty()
+        self._project.layer_stack.layers_changed.emit()
+        if self._on_offset_changed:
+            self._on_offset_changed()
+        return True
+
+    @staticmethod
+    def _detect_hex_orientation(
+        center: QPointF, points: list[QPointF],
+    ) -> str:
+        """Return "flat" or "pointy" based on the angles from center to the
+        clicked corner points.
+
+        Flat-top hex corners lie at 0/60/120/180/240/300°; pointy-top at
+        30/90/150/210/270/330°.  We average |angle mod 60| across all points
+        and decide by whether the average is closer to 0 or 30.
+        """
+        import math
+        residuals: list[float] = []
+        for p in points:
+            dx = p.x() - center.x()
+            dy = p.y() - center.y()
+            if dx * dx + dy * dy < 1e-12:
+                continue
+            ang = math.degrees(math.atan2(dy, dx)) % 60.0
+            # distance to nearest of {0, 60}
+            residuals.append(min(ang, 60.0 - ang))
+        if not residuals:
+            return "flat"
+        avg = sum(residuals) / len(residuals)
+        # avg near 0 → flat-top; avg near 30 → pointy-top
+        return "flat" if avg < 15.0 else "pointy"
+
+    def _finalize_hexgrid_pick(self) -> None:
+        result = self._circumcircle(*self._hex_points)
+        points_copy = list(self._hex_points)
+        self.defining_hexgrid = False
+        self._hex_points = []
+        if result is None or self.on_hexgrid_defined is None:
+            return
+        center, radius = result
+        orientation = self._detect_hex_orientation(center, points_copy)
+        self.on_hexgrid_defined(center, radius, orientation)
 
     # ------------------------------------------------------------------
     # Mouse events
@@ -231,6 +405,12 @@ class BackgroundTool(Tool):
 
     def mouse_press(self, event: QMouseEvent, world_pos: QPointF, hex_coord: Hex) -> None:
         if event.button() != Qt.MouseButton.LeftButton:
+            return
+
+        if self.defining_hexgrid:
+            self._hex_points.append(QPointF(world_pos))
+            if len(self._hex_points) >= 3:
+                self._finalize_hexgrid_pick()
             return
 
         if self.edit_mode == "move":
@@ -242,6 +422,34 @@ class BackgroundTool(Tool):
                 self._drag_start_world = world_pos
                 self._drag_start_offset_x = bg_layer.offset_x
                 self._drag_start_offset_y = bg_layer.offset_y
+                # Snapshot morph corners so Move-drag translates them along
+                # with the image when a custom warp is active.  Without
+                # this the image would paint fixed at the morph corners
+                # while offset_x/y drifted, visually detaching from the
+                # drag gesture.
+                if bg_layer.morph_corners is not None:
+                    self._drag_start_morph_corners = [
+                        (float(x), float(y))
+                        for (x, y) in bg_layer.morph_corners
+                    ]
+                else:
+                    self._drag_start_morph_corners = None
+
+        elif self.edit_mode == "morph":
+            if self.locked:
+                return
+            bg_layer = self.find_background_layer()
+            if bg_layer is None or not bg_layer.has_image():
+                return
+            kind, idx = self._hit_test_morph_handle(bg_layer, world_pos)
+            if idx >= 0:
+                self._morph_drag_kind = kind
+                self._morph_drag_idx = idx
+                self._morph_drag_start_world = QPointF(world_pos)
+                corners = bg_layer.get_morph_corners() or []
+                self._morph_drag_start_corners = [
+                    (float(x), float(y)) for (x, y) in corners
+                ]
 
         elif self.edit_mode == "paint":
             bg_layer = self.find_background_layer()
@@ -258,7 +466,10 @@ class BackgroundTool(Tool):
 
         elif self.edit_mode == "erase":
             bg_layer = self.find_background_layer()
-            if not bg_layer or not bg_layer.has_image() or self.locked:
+            # NOTE: explicitly ALLOW erase while locked — erase only mutates
+            # alpha pixels, never position / scale / rotation, so the lock
+            # (which protects against accidental re-positioning) still holds.
+            if not bg_layer or not bg_layer.has_image():
                 return
             ctrl = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
             shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
@@ -335,10 +546,85 @@ class BackgroundTool(Tool):
             dy = world_pos.y() - self._drag_start_world.y()
             bg_layer.offset_x = self._drag_start_offset_x + dx
             bg_layer.offset_y = self._drag_start_offset_y + dy
+            # Translate a persisted morph warp so it follows the drag.
+            if self._drag_start_morph_corners is not None:
+                bg_layer.morph_corners = [
+                    (x + dx, y + dy)
+                    for (x, y) in self._drag_start_morph_corners
+                ]
             bg_layer.mark_dirty()
             self._project.layer_stack.layers_changed.emit()
             if self._on_offset_changed:
                 self._on_offset_changed()
+
+        elif self.edit_mode == "morph":
+            # Hover-cursor feedback (no drag in progress): re-hit-test and
+            # update the hover state so the `cursor` property returns the
+            # right shape on the next `cursor_changed` emission.
+            if self._morph_drag_idx < 0:
+                bg_layer_h = self.find_background_layer()
+                if bg_layer_h is not None and bg_layer_h.has_image():
+                    kind, idx = self._hit_test_morph_handle(bg_layer_h, world_pos)
+                else:
+                    kind, idx = "", -1
+                if (kind != self._morph_hover_kind
+                        or idx != self._morph_hover_idx):
+                    self._morph_hover_kind = kind
+                    self._morph_hover_idx = idx
+                    if self.on_cursor_hint_changed is not None:
+                        self.on_cursor_hint_changed()
+                return
+
+            if (self._morph_drag_start_world is None or
+                    self._morph_drag_start_corners is None):
+                return
+            bg_layer = self.find_background_layer()
+            if bg_layer is None:
+                return
+            dx = world_pos.x() - self._morph_drag_start_world.x()
+            dy = world_pos.y() - self._morph_drag_start_world.y()
+            new_corners = list(self._morph_drag_start_corners)
+            if self._morph_drag_kind == "corner":
+                # Corner drag: change width AND height simultaneously, but
+                # NEVER distort the image — the rectangle stays axis-
+                # aligned.  The diagonally opposite corner acts as a fixed
+                # pivot; the two adjacent corners snap so the four corners
+                # continue to describe a rectangle.
+                #
+                # Lookup table: for each dragged corner, which of the
+                # remaining two shares its Y (horizontal-adjacent) and
+                # which shares its X (vertical-adjacent).
+                #   TL(0) neighbours: TR(1)=h-adj, BL(3)=v-adj
+                #   TR(1) neighbours: TL(0)=h-adj, BR(2)=v-adj
+                #   BR(2) neighbours: BL(3)=h-adj, TR(1)=v-adj
+                #   BL(3) neighbours: BR(2)=h-adj, TL(0)=v-adj
+                _ADJ = ((1, 3), (0, 2), (3, 1), (2, 0))
+                ci = self._morph_drag_idx
+                opp = (ci + 2) % 4
+                h_adj, v_adj = _ADJ[ci]
+                cx, cy = new_corners[ci]
+                new_corners[ci] = (cx + dx, cy + dy)
+                px, py = new_corners[opp]
+                # h_adj shares the dragged corner's Y and opp's X
+                new_corners[h_adj] = (px, new_corners[ci][1])
+                # v_adj shares the dragged corner's X and opp's Y
+                new_corners[v_adj] = (new_corners[ci][0], py)
+            else:
+                edge_idx = self._morph_drag_idx
+                a, b = self._MORPH_EDGE_PAIRS[edge_idx]
+                if edge_idx in (0, 2):
+                    # Top / Bottom edge: vertical move only, both corners share dy.
+                    ax, ay = new_corners[a]; bx, by = new_corners[b]
+                    new_corners[a] = (ax, ay + dy)
+                    new_corners[b] = (bx, by + dy)
+                else:
+                    # Left / Right edge: horizontal move only, both corners share dx.
+                    ax, ay = new_corners[a]; bx, by = new_corners[b]
+                    new_corners[a] = (ax + dx, ay)
+                    new_corners[b] = (bx + dx, by)
+            bg_layer.morph_corners = new_corners
+            bg_layer.mark_dirty()
+            self._project.layer_stack.layers_changed.emit()
 
         elif self.edit_mode == "paint" and self._painting:
             bg_layer = self.find_background_layer()
@@ -357,8 +643,31 @@ class BackgroundTool(Tool):
     def mouse_release(self, event: QMouseEvent, world_pos: QPointF, hex_coord: Hex) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             if self.edit_mode == "move":
+                if self._is_dragging and self.snap_image_to_hex:
+                    self._snap_image_offset()
                 self._is_dragging = False
                 self._drag_start_world = None
+            elif self.edit_mode == "morph":
+                if (self._morph_drag_idx >= 0 and
+                        self._morph_drag_start_corners is not None):
+                    bg_layer = self.find_background_layer()
+                    if bg_layer is not None and bg_layer.morph_corners is not None:
+                        # Only commit an undo step if the corner actually moved.
+                        old = self._morph_drag_start_corners
+                        new = list(bg_layer.morph_corners)
+                        if old != new:
+                            # Revert to old, then push the delta through the
+                            # command stack so Undo works.
+                            bg_layer.morph_corners = list(old)
+                            from app.commands.background_commands import (
+                                SetMorphCornersCommand,
+                            )
+                            cmd = SetMorphCornersCommand(bg_layer, new)
+                            self._command_stack.execute(cmd)
+                self._morph_drag_kind = ""
+                self._morph_drag_idx = -1
+                self._morph_drag_start_world = None
+                self._morph_drag_start_corners = None
             elif self.edit_mode == "paint" and self._painting:
                 bg_layer = self.find_background_layer()
                 if self._paint_command and bg_layer:
@@ -393,6 +702,40 @@ class BackgroundTool(Tool):
     # Key events
     # ------------------------------------------------------------------
 
+    def key_press(self, event) -> None:
+        if self.defining_hexgrid and event.key() == Qt.Key.Key_Escape:
+            self.cancel_define_hexgrid()
+            return
+
+        key = event.key()
+        mods = event.modifiers()
+        ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+        shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+
+        # E = toggle erase mode
+        if key == Qt.Key.Key_E and not ctrl and not shift:
+            if self.edit_mode == "erase":
+                self.set_edit_mode(self._pre_erase_mode)
+            else:
+                self._pre_erase_mode = self.edit_mode
+                self.set_edit_mode("erase")
+            if self._mode_changed_cb is not None:
+                self._mode_changed_cb()
+            return
+
+        # [ / ] adjust erase brush size (erase mode only)
+        if self.edit_mode == "erase" and key in (
+            Qt.Key.Key_BracketLeft, Qt.Key.Key_BracketRight,
+        ):
+            step = 10.0 if shift else 2.0
+            if key == Qt.Key.Key_BracketLeft:
+                self.erase_brush_size = max(1.0, self.erase_brush_size - step)
+            else:
+                self.erase_brush_size = min(500.0, self.erase_brush_size + step)
+            if self._mode_changed_cb is not None:
+                self._mode_changed_cb()
+            return
+
     def key_release(self, event) -> None:
         # Stop size drag if Ctrl is released mid-drag
         if self._erase_size_dragging and event.key() == Qt.Key.Key_Control:
@@ -409,6 +752,73 @@ class BackgroundTool(Tool):
         layout: Layout,
         hover_hex: Hex | None,
     ) -> None:
+        # Define-hexgrid mode: draw clicked corner points + circle preview
+        if self.defining_hexgrid:
+            painter.save()
+            pen = QPen(QColor(0, 200, 255), 2.0)
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            painter.setBrush(QColor(0, 200, 255, 120))
+            r_marker = 6.0
+            for i, p in enumerate(self._hex_points):
+                painter.drawEllipse(p, r_marker, r_marker)
+                # Number label next to the marker
+                label_pen = QPen(QColor(0, 0, 0))
+                label_pen.setCosmetic(True)
+                painter.setPen(label_pen)
+                painter.drawText(p + QPointF(8, -8), str(i + 1))
+                painter.setPen(pen)
+            # Preview circle after 3 points collected (before finalize)
+            if len(self._hex_points) == 3:
+                result = self._circumcircle(*self._hex_points)
+                if result is not None:
+                    center, radius = result
+                    preview_pen = QPen(QColor(0, 200, 255), 2.0, Qt.PenStyle.DashLine)
+                    preview_pen.setCosmetic(True)
+                    painter.setPen(preview_pen)
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.drawEllipse(center, radius, radius)
+            painter.restore()
+            return  # skip other overlays while picking
+
+        # Morph mode: draw the bounding rectangle + 4 edge-midpoint handles.
+        # Only edge midpoints — dragging an edge stretches the image along
+        # that axis, so the image stays rectangular (no skew / perspective).
+        if self.edit_mode == "morph":
+            bg_layer_m = self.find_background_layer()
+            if bg_layer_m and bg_layer_m.has_image():
+                corners = bg_layer_m.get_morph_corners() or []
+                if len(corners) == 4:
+                    painter.save()
+                    outline_pen = QPen(QColor(0, 200, 255, 200), 1.5)
+                    outline_pen.setCosmetic(True)
+                    outline_pen.setStyle(Qt.PenStyle.DashLine)
+                    painter.setPen(outline_pen)
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    poly = QPolygonF([QPointF(x, y) for (x, y) in corners])
+                    painter.drawPolygon(poly)
+                    # Edge-midpoint handles (round, cyan) — axis-stretch.
+                    r = 7.0
+                    for mx, my in self._morph_edge_midpoints(corners):
+                        handle_pen = QPen(QColor(255, 255, 255), 2.0)
+                        handle_pen.setCosmetic(True)
+                        painter.setPen(handle_pen)
+                        painter.setBrush(QColor(0, 200, 255, 220))
+                        painter.drawEllipse(QPointF(mx, my), r, r)
+                    # Corner handles (square, orange) — free 2-D drag.
+                    # Drawn ON TOP of edge handles so the user always sees
+                    # them; the hit-tester also picks corners first.
+                    cr = 7.0
+                    for (cx, cy) in corners:
+                        handle_pen = QPen(QColor(255, 255, 255), 2.0)
+                        handle_pen.setCosmetic(True)
+                        painter.setPen(handle_pen)
+                        painter.setBrush(QColor(255, 140, 20, 230))
+                        painter.drawRect(
+                            QRectF(cx - cr, cy - cr, cr * 2, cr * 2),
+                        )
+                    painter.restore()
+
         # In move mode: show hex hover highlight
         if self.edit_mode == "move" and hover_hex is not None:
             corners = hex_corners(layout, hover_hex)
@@ -540,24 +950,51 @@ class BackgroundTool(Tool):
     # ------------------------------------------------------------------
 
     def _erase_at(self, bg_layer: BackgroundImageLayer, world_pos: QPointF) -> None:
-        """Erase (set transparent) a circular region at world_pos."""
-        img_x, img_y = bg_layer.world_to_pixel(world_pos.x(), world_pos.y())
+        """Erase (set transparent) a circular region at world_pos.
+
+        When Tile mode is active, the erase is applied to the layer's
+        world-space erase mask instead of the raw image pixels — so
+        erasing at world coord (x, y) affects THAT location on the map
+        rather than the matching pixel on every tile instance.
+        """
+        # World-space erase path (tile mode).  Allocates the mask on
+        # first use, then just carves a soft circle into it.  Radius
+        # stays in world units because the mask uses 1 px = 1 world
+        # unit.
+        if bg_layer.tile_enabled:
+            map_bounds = self._project.grid_config.get_map_pixel_bounds()
+            bg_layer.ensure_world_erase_mask(map_bounds)
+            bg_layer.erase_at_world(
+                world_pos.x(), world_pos.y(),
+                float(self.erase_brush_size),
+                float(self.erase_hardness),
+            )
+            self._project.layer_stack.layers_changed.emit()
+            return
+
+        # Legacy image-pixel path (non-tile mode) — keeps erase glued
+        # to the image, so dragging the image drags the erased hole.
         img = bg_layer.get_qimage()
         if img is None:
             return
 
-        # Convert world-unit radius to image pixels
+        # Incremental patch path: carves the circle into _qimage,
+        # _pixmap, AND _clipped_pixmap in-place.  No cache invalidation
+        # → no full pixmap rebuild on the next paint (was 100–400 ms per
+        # stamp for a large reference image).  `patch_erased_region_world`
+        # also leaves _qimage_edit_version alone so the grid-clip cache
+        # survives the whole stroke.
+        bg_layer.patch_erased_region_world(
+            world_pos.x(), world_pos.y(),
+            float(self.erase_brush_size),
+            float(self.erase_hardness),
+        )
+
+        # Red-circle overlay preview (the stroke-visualisation image
+        # shown over the eraser cursor).  Kept exactly as before — it's
+        # a separate small QImage, no perf concern.
+        img_x, img_y = bg_layer.world_to_pixel(world_pos.x(), world_pos.y())
         r = self.erase_brush_size / bg_layer.scale if bg_layer.scale > 0 else self.erase_brush_size
-
-        p = QPainter(img)
-        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(0, 0, 0, 0))  # fully transparent
-        p.drawEllipse(QPointF(img_x, img_y), r, r)
-        p.end()
-
-        # Stamp red circle into overlay (full stroke, not just erased pixels)
         if self._erase_overlay is None:
             self._erase_overlay = QImage(
                 img.width(), img.height(), QImage.Format.Format_ARGB32,
@@ -571,7 +1008,6 @@ class BackgroundTool(Tool):
         p2.drawEllipse(QPointF(img_x, img_y), r, r)
         p2.end()
 
-        bg_layer._pixmap = None  # invalidate render cache
         self._project.layer_stack.layers_changed.emit()
 
     def _restore_at(self, bg_layer: BackgroundImageLayer, world_pos: QPointF) -> None:
@@ -895,6 +1331,91 @@ class BackgroundTool(Tool):
             if isinstance(layer, BackgroundImageLayer):
                 return layer
         return None
+
+    # ------------------------------------------------------------------
+    # Morph helpers
+    # ------------------------------------------------------------------
+
+    # Edge index convention (matches _morph_edge_midpoints order):
+    #   0 = TOP    (between corners 0=TL and 1=TR)   — vertical drag
+    #   1 = RIGHT  (between corners 1=TR and 2=BR)   — horizontal drag
+    #   2 = BOTTOM (between corners 2=BR and 3=BL)   — vertical drag
+    #   3 = LEFT   (between corners 3=BL and 0=TL)   — horizontal drag
+    _MORPH_EDGE_PAIRS = ((0, 1), (1, 2), (2, 3), (3, 0))
+
+    @staticmethod
+    def _morph_edge_midpoints(
+        corners: list[tuple[float, float]],
+    ) -> list[tuple[float, float]]:
+        pairs = BackgroundTool._MORPH_EDGE_PAIRS
+        return [
+            ((corners[a][0] + corners[b][0]) * 0.5,
+             (corners[a][1] + corners[b][1]) * 0.5)
+            for (a, b) in pairs
+        ]
+
+    def _hit_test_morph_corner(
+        self, bg_layer: BackgroundImageLayer, world_pos: QPointF,
+        tol: float = 10.0,
+    ) -> int:
+        """Return the index of the morph EDGE-midpoint handle within *tol*
+        world units of *world_pos*, or -1 if none matches.  Kept for
+        backwards compatibility; new code uses ``_hit_test_morph_handle``
+        which also returns the CORNER handles.  Picks the closest edge
+        handle if multiple are within the tolerance."""
+        corners = bg_layer.get_morph_corners() or []
+        if len(corners) != 4:
+            return -1
+        best_idx = -1
+        best_d2 = tol * tol
+        for i, (mx, my) in enumerate(self._morph_edge_midpoints(corners)):
+            dx = world_pos.x() - mx
+            dy = world_pos.y() - my
+            d2 = dx * dx + dy * dy
+            if d2 <= best_d2:
+                best_d2 = d2
+                best_idx = i
+        return best_idx
+
+    def _hit_test_morph_handle(
+        self, bg_layer: BackgroundImageLayer, world_pos: QPointF,
+        tol: float = 10.0,
+    ) -> tuple[str, int]:
+        """Return ``(kind, index)`` for the closest morph handle within
+        *tol* world units of *world_pos*.  CORNER handles are preferred
+        over EDGE handles when their hit circles overlap, because corner
+        handles are drawn ON TOP of edges in the overlay.
+        Returns ``("", -1)`` when no handle is in range.
+        """
+        corners = bg_layer.get_morph_corners() or []
+        if len(corners) != 4:
+            return "", -1
+        tol2 = tol * tol
+        # Corners first (on-top in the overlay).
+        best_corner = -1
+        best_corner_d2 = tol2
+        for i, (cx, cy) in enumerate(corners):
+            dx = world_pos.x() - cx
+            dy = world_pos.y() - cy
+            d2 = dx * dx + dy * dy
+            if d2 <= best_corner_d2:
+                best_corner_d2 = d2
+                best_corner = i
+        if best_corner >= 0:
+            return "corner", best_corner
+        # Then edges.
+        best_edge = -1
+        best_edge_d2 = tol2
+        for i, (mx, my) in enumerate(self._morph_edge_midpoints(corners)):
+            dx = world_pos.x() - mx
+            dy = world_pos.y() - my
+            d2 = dx * dx + dy * dy
+            if d2 <= best_edge_d2:
+                best_edge_d2 = d2
+                best_edge = i
+        if best_edge >= 0:
+            return "edge", best_edge
+        return "", -1
 
     def _require_numpy_dialog(self, parent: QWidget | None = None) -> None:
         """Show a dialog if numpy is not installed."""

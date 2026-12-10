@@ -17,6 +17,7 @@ class HexsidePreset:
     paint_mode: str = "color"
     color: str = "#000000"
     width: float = 3.0
+    cap: str = "round"
     outline: bool = False
     outline_color: str = "#000000"
     outline_width: float = 1.0
@@ -37,13 +38,47 @@ class HexsidePreset:
     texture_rotation: float = 0.0
     opacity: float = 1.0
     outline_opacity: float = 1.0
+    hardness: float = 1.0
     falloff_width: float = 20.0
     falloff_amount: float = 1.0
     falloff_random: float = 0.0
     teeth_count: int = 4
     teeth_size: float = 8.0
+    teeth_length: float = 0.0
     teeth_color: str = "#000000"
     teeth_opacity: float = 1.0
+    gradient_type: str = "teeth"
+    lines_color: str = "#000000"
+    lines_count: int = 10
+    lines_length: float = 6.0
+    lines_width: float = 1.0
+    lines_curve: float = 0.0
+    lines_bend: float = 0.0
+    lines_opacity: float = 1.0
+    # --- Layer-level effects (shadow / bevel / structure) ---
+    shadow_enabled: bool = False
+    shadow_type: str = "outer"
+    shadow_color: str = "#000000"
+    shadow_opacity: float = 0.5
+    shadow_angle: float = 120.0
+    shadow_distance: float = 5.0
+    shadow_spread: float = 0.0
+    shadow_size: float = 5.0
+    bevel_enabled: bool = False
+    bevel_type: str = "inner"
+    bevel_angle: float = 120.0
+    bevel_size: float = 3.0
+    bevel_depth: float = 0.5
+    bevel_highlight_color: str = "#ffffff"
+    bevel_highlight_opacity: float = 0.75
+    bevel_shadow_color: str = "#000000"
+    bevel_shadow_opacity: float = 0.75
+    structure_enabled: bool = False
+    structure_pattern_id: str | None = None
+    structure_scale: float = 1.0
+    structure_depth: float = 50.0
+    structure_invert: bool = False
+    outline_above_effects: bool = False
 
     def serialize(self) -> dict:
         data = {
@@ -51,6 +86,7 @@ class HexsidePreset:
             "paint_mode": self.paint_mode,
             "color": self.color,
             "width": self.width,
+            "cap": self.cap,
             "outline": self.outline,
             "outline_color": self.outline_color,
             "outline_width": self.outline_width,
@@ -77,15 +113,54 @@ class HexsidePreset:
             data["opacity"] = self.opacity
         if self.outline_opacity != 1.0:
             data["outline_opacity"] = self.outline_opacity
+        if self.hardness != 1.0:
+            data["hardness"] = self.hardness
         data["falloff_width"] = self.falloff_width
         data["falloff_amount"] = self.falloff_amount
         if self.falloff_random > 0:
             data["falloff_random"] = self.falloff_random
         data["teeth_count"] = self.teeth_count
         data["teeth_size"] = self.teeth_size
+        if self.teeth_length != 0.0:
+            data["teeth_length"] = self.teeth_length
         data["teeth_color"] = self.teeth_color
         if self.teeth_opacity != 1.0:
             data["teeth_opacity"] = self.teeth_opacity
+        if self.gradient_type != "teeth":
+            data["gradient_type"] = self.gradient_type
+        data["lines_color"] = self.lines_color
+        data["lines_count"] = self.lines_count
+        data["lines_length"] = self.lines_length
+        data["lines_width"] = self.lines_width
+        data["lines_curve"] = self.lines_curve
+        data["lines_bend"] = self.lines_bend
+        if self.lines_opacity != 1.0:
+            data["lines_opacity"] = self.lines_opacity
+        # --- Effects ---
+        data["shadow_enabled"] = self.shadow_enabled
+        data["shadow_type"] = self.shadow_type
+        data["shadow_color"] = self.shadow_color
+        data["shadow_opacity"] = self.shadow_opacity
+        data["shadow_angle"] = self.shadow_angle
+        data["shadow_distance"] = self.shadow_distance
+        data["shadow_spread"] = self.shadow_spread
+        data["shadow_size"] = self.shadow_size
+        data["bevel_enabled"] = self.bevel_enabled
+        data["bevel_type"] = self.bevel_type
+        data["bevel_angle"] = self.bevel_angle
+        data["bevel_size"] = self.bevel_size
+        data["bevel_depth"] = self.bevel_depth
+        data["bevel_highlight_color"] = self.bevel_highlight_color
+        data["bevel_highlight_opacity"] = self.bevel_highlight_opacity
+        data["bevel_shadow_color"] = self.bevel_shadow_color
+        data["bevel_shadow_opacity"] = self.bevel_shadow_opacity
+        data["structure_enabled"] = self.structure_enabled
+        if self.structure_pattern_id is not None:
+            data["structure_pattern_id"] = self.structure_pattern_id
+        data["structure_scale"] = self.structure_scale
+        data["structure_depth"] = self.structure_depth
+        data["structure_invert"] = self.structure_invert
+        data["outline_above_effects"] = self.outline_above_effects
         return data
 
     @classmethod
@@ -95,6 +170,7 @@ class HexsidePreset:
             paint_mode=data.get("paint_mode", "color"),
             color=data.get("color", "#000000"),
             width=data.get("width", 3.0),
+            cap=data.get("cap", "round"),
             outline=data.get("outline", False),
             outline_color=data.get("outline_color", "#000000"),
             outline_width=data.get("outline_width", 1.0),
@@ -115,13 +191,46 @@ class HexsidePreset:
             texture_rotation=data.get("texture_rotation", 0.0),
             opacity=data.get("opacity", 1.0),
             outline_opacity=data.get("outline_opacity", 1.0),
+            hardness=float(data.get("hardness", 1.0)),
             falloff_width=data.get("falloff_width", 20.0),
             falloff_amount=data.get("falloff_amount", 1.0),
             falloff_random=data.get("falloff_random", 0.0),
             teeth_count=data.get("teeth_count", 4),
             teeth_size=data.get("teeth_size", 8.0),
+            teeth_length=float(data.get("teeth_length", 0.0)),
             teeth_color=data.get("teeth_color", "#000000"),
             teeth_opacity=data.get("teeth_opacity", 1.0),
+            gradient_type=data.get("gradient_type", "teeth"),
+            lines_color=data.get("lines_color", "#000000"),
+            lines_count=int(data.get("lines_count", 10)),
+            lines_length=float(data.get("lines_length", 6.0)),
+            lines_width=float(data.get("lines_width", 1.0)),
+            lines_curve=float(data.get("lines_curve", 0.0)),
+            lines_bend=float(data.get("lines_bend", 0.0)),
+            lines_opacity=float(data.get("lines_opacity", 1.0)),
+            shadow_enabled=bool(data.get("shadow_enabled", False)),
+            shadow_type=data.get("shadow_type", "outer"),
+            shadow_color=data.get("shadow_color", "#000000"),
+            shadow_opacity=float(data.get("shadow_opacity", 0.5)),
+            shadow_angle=float(data.get("shadow_angle", 120.0)),
+            shadow_distance=float(data.get("shadow_distance", 5.0)),
+            shadow_spread=float(data.get("shadow_spread", 0.0)),
+            shadow_size=float(data.get("shadow_size", 5.0)),
+            bevel_enabled=bool(data.get("bevel_enabled", False)),
+            bevel_type=data.get("bevel_type", "inner"),
+            bevel_angle=float(data.get("bevel_angle", 120.0)),
+            bevel_size=float(data.get("bevel_size", 3.0)),
+            bevel_depth=float(data.get("bevel_depth", 0.5)),
+            bevel_highlight_color=data.get("bevel_highlight_color", "#ffffff"),
+            bevel_highlight_opacity=float(data.get("bevel_highlight_opacity", 0.75)),
+            bevel_shadow_color=data.get("bevel_shadow_color", "#000000"),
+            bevel_shadow_opacity=float(data.get("bevel_shadow_opacity", 0.75)),
+            structure_enabled=bool(data.get("structure_enabled", False)),
+            structure_pattern_id=data.get("structure_pattern_id") or data.get("structure_texture_id"),
+            structure_scale=float(data.get("structure_scale", 1.0)),
+            structure_depth=float(data.get("structure_depth", 50.0)),
+            structure_invert=bool(data.get("structure_invert", False)),
+            outline_above_effects=bool(data.get("outline_above_effects", False)),
         )
 
 

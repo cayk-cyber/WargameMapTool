@@ -79,6 +79,8 @@ class PathTool(Tool):
         self._project = project
         self._command_stack = command_stack
         self.mode: str = "place"  # "place" or "select"
+        self._pre_select_mode: str = "place"
+        self._mode_changed_cb = None  # type: ignore[assignment]
         self.draw_on_bottom: bool = False
 
         # Placement settings
@@ -101,6 +103,34 @@ class PathTool(Tool):
         self.bg_texture_id: str = ""
         self.bg_texture_zoom: float = 1.0
         self.bg_texture_rotation: float = 0.0
+        # Second background path (drawn UNDERNEATH bg1).  Mirrors bg1.
+        self.bg2_enabled: bool = False
+        self.bg2_color: str = "#000000"
+        self.bg2_width: float = 9.0
+        self.bg2_line_type: str = "solid"
+        self.bg2_dash_length: float = 6.0
+        self.bg2_gap_length: float = 4.0
+        self.bg2_dash_cap: str = "flat"
+        self.bg2_texture_id: str = ""
+        self.bg2_texture_zoom: float = 1.0
+        self.bg2_texture_rotation: float = 0.0
+        self.bg2_opacity: float = 1.0
+        self.bg2_hardness: float = 1.0
+        self.bg2_as_ring: bool = False
+        # Third background path (drawn UNDERNEATH bg2).  Mirrors bg1 / bg2.
+        self.bg3_enabled: bool = False
+        self.bg3_color: str = "#000000"
+        self.bg3_width: float = 12.0
+        self.bg3_line_type: str = "solid"
+        self.bg3_dash_length: float = 6.0
+        self.bg3_gap_length: float = 4.0
+        self.bg3_dash_cap: str = "flat"
+        self.bg3_texture_id: str = ""
+        self.bg3_texture_zoom: float = 1.0
+        self.bg3_texture_rotation: float = 0.0
+        self.bg3_opacity: float = 1.0
+        self.bg3_hardness: float = 1.0
+        self.bg3_as_ring: bool = False
         self.random: bool = False
         self.random_amplitude: float = 2.0
         self.random_distance: float = 0.0
@@ -109,6 +139,9 @@ class PathTool(Tool):
         self.random_offset: float = 0.0
         self.opacity: float = 1.0
         self.bg_opacity: float = 1.0
+        self.bg_as_ring: bool = False
+        self.hardness: float = 1.0    # 1.0 = hard edge, <1.0 = feathered halo
+        self.bg_hardness: float = 1.0
 
         # Hover state
         self._hover_link: tuple[Hex, int] | None = None  # (hex, direction)
@@ -134,6 +167,30 @@ class PathTool(Tool):
         # Selection change callback
         self.on_selection_changed = None
 
+        # ---- Placement staging (stage-then-commit workflow) ----
+        # Only applies in mode == "place"; Select bypasses.  Keyed by
+        # hex_edge_key so dedup matches _placed_links_in_drag.
+        self.placement_mode: str = "quality"
+        self._staged_paths: dict = {}
+        self._staged_changed_cb = None  # type: ignore[assignment]
+
+        # Pre-rolled seed: hover preview and mouse_press use the SAME
+        # random geometry.  Re-rolled after every successful placement.
+        self._pending_random_seed: int | None = None
+
+    def _ensure_pending_random_seed(self) -> int:
+        """Return the pre-rolled seed, sampling if none yet.  Shared
+        between hover preview and the actual click so what you see IS
+        what you get."""
+        if self._pending_random_seed is None:
+            self._pending_random_seed = _random.randint(0, 999999)
+        return self._pending_random_seed
+
+    def _consume_pending_random_seed(self) -> int:
+        seed = self._ensure_pending_random_seed()
+        self._pending_random_seed = None
+        return seed
+
     def reset_to_defaults(self) -> None:
         """Reset all user-facing settings to constructor defaults."""
         self.mode = "place"
@@ -156,6 +213,32 @@ class PathTool(Tool):
         self.bg_texture_id = ""
         self.bg_texture_zoom = 1.0
         self.bg_texture_rotation = 0.0
+        self.bg2_enabled = False
+        self.bg2_color = "#000000"
+        self.bg2_width = 9.0
+        self.bg2_line_type = "solid"
+        self.bg2_dash_length = 6.0
+        self.bg2_gap_length = 4.0
+        self.bg2_dash_cap = "flat"
+        self.bg2_texture_id = ""
+        self.bg2_texture_zoom = 1.0
+        self.bg2_texture_rotation = 0.0
+        self.bg2_opacity = 1.0
+        self.bg2_hardness = 1.0
+        self.bg2_as_ring = False
+        self.bg3_enabled = False
+        self.bg3_color = "#000000"
+        self.bg3_width = 12.0
+        self.bg3_line_type = "solid"
+        self.bg3_dash_length = 6.0
+        self.bg3_gap_length = 4.0
+        self.bg3_dash_cap = "flat"
+        self.bg3_texture_id = ""
+        self.bg3_texture_zoom = 1.0
+        self.bg3_texture_rotation = 0.0
+        self.bg3_opacity = 1.0
+        self.bg3_hardness = 1.0
+        self.bg3_as_ring = False
         self.random = False
         self.random_amplitude = 2.0
         self.random_distance = 0.0
@@ -164,6 +247,8 @@ class PathTool(Tool):
         self.random_offset = 0.0
         self.opacity = 1.0
         self.bg_opacity = 1.0
+        self.hardness = 1.0
+        self.bg_hardness = 1.0
         self._hover_link = None
         self._selected = None
         self._interaction = None
@@ -244,8 +329,34 @@ class PathTool(Tool):
             bg_texture_id=self.bg_texture_id,
             bg_texture_zoom=self.bg_texture_zoom,
             bg_texture_rotation=self.bg_texture_rotation,
+            bg2_enabled=self.bg2_enabled,
+            bg2_color=self.bg2_color,
+            bg2_width=self.bg2_width,
+            bg2_line_type=self.bg2_line_type,
+            bg2_dash_length=self.bg2_dash_length,
+            bg2_gap_length=self.bg2_gap_length,
+            bg2_dash_cap=self.bg2_dash_cap,
+            bg2_texture_id=self.bg2_texture_id,
+            bg2_texture_zoom=self.bg2_texture_zoom,
+            bg2_texture_rotation=self.bg2_texture_rotation,
+            bg2_opacity=self.bg2_opacity,
+            bg2_hardness=self.bg2_hardness,
+            bg2_as_ring=self.bg2_as_ring,
+            bg3_enabled=self.bg3_enabled,
+            bg3_color=self.bg3_color,
+            bg3_width=self.bg3_width,
+            bg3_line_type=self.bg3_line_type,
+            bg3_dash_length=self.bg3_dash_length,
+            bg3_gap_length=self.bg3_gap_length,
+            bg3_dash_cap=self.bg3_dash_cap,
+            bg3_texture_id=self.bg3_texture_id,
+            bg3_texture_zoom=self.bg3_texture_zoom,
+            bg3_texture_rotation=self.bg3_texture_rotation,
+            bg3_opacity=self.bg3_opacity,
+            bg3_hardness=self.bg3_hardness,
+            bg3_as_ring=self.bg3_as_ring,
             random=self.random,
-            random_seed=_random.randint(0, 999999),
+            random_seed=self._consume_pending_random_seed(),
             random_amplitude=self.random_amplitude,
             random_distance=self.random_distance,
             random_endpoint=self.random_endpoint,
@@ -253,6 +364,9 @@ class PathTool(Tool):
             random_offset=self.random_offset,
             opacity=self.opacity,
             bg_opacity=self.bg_opacity,
+            bg_as_ring=self.bg_as_ring,
+            hardness=self.hardness,
+            bg_hardness=self.bg_hardness,
         )
 
         # Snap ep_a to existing paths sharing hex_a endpoint
@@ -272,6 +386,14 @@ class PathTool(Tool):
             if (existing.hex_b_q, existing.hex_b_r) == (obj.hex_b_q, obj.hex_b_r):
                 obj.ep_b = list(existing.ep_b)
                 break
+
+        if self.placement_mode == "performance":
+            # Performance path: stash the fully-constructed PathObject.
+            # RMB in place mode on a staged link removes it; the Commit
+            # bar flushes everything as one CompoundCommand.
+            self._staged_paths[key] = (obj, self.draw_on_bottom)
+            self._notify_staged_changed()
+            return
 
         cmd = PlacePathCommand(layer, obj, bottom=self.draw_on_bottom)
         cmd.execute()
@@ -439,12 +561,27 @@ class PathTool(Tool):
                 if self._hover_link:
                     hex_c, direction = self._hover_link
                     neighbor = hex_neighbor(hex_c, direction)
+                    # Staging takes priority: pop the staged path if any.
+                    key = hex_edge_key(hex_c, neighbor)
+                    if key in self._staged_paths:
+                        self._staged_paths.pop(key, None)
+                        self._notify_staged_changed()
+                        return
                     existing = layer.get_path_at_edge(hex_c, neighbor)
                     if existing:
                         cmd = RemovePathCommand(layer, existing)
                         self._command_stack.execute(cmd)
 
         else:  # select mode
+            if event.button() == Qt.MouseButton.RightButton:
+                hit = layer.hit_test(wx, wy, layout)
+                if hit:
+                    cmd = RemovePathCommand(layer, hit)
+                    self._command_stack.execute(cmd)
+                    if self._selected and self._selected is hit:
+                        self._selected = None
+                        self._notify_selection()
+                return
             if event.button() != Qt.MouseButton.LeftButton:
                 return
 
@@ -663,16 +800,112 @@ class PathTool(Tool):
                 self._cp_synced_objs = []
 
     def key_press(self, event: QKeyEvent) -> None:
-        if event.key() == Qt.Key.Key_Delete and self._selected:
+        key = event.key()
+        mods = event.modifiers()
+        ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+        shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+
+        # Enter / Esc on staged placement items — mirror Fill / Border.
+        if self._staged_paths:
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                self.commit_staged()
+                return
+            if key == Qt.Key.Key_Escape:
+                self.discard_staged()
+                return
+
+        # V = toggle select mode
+        if key == Qt.Key.Key_V and not ctrl and not shift:
+            if self.mode == "select":
+                self.mode = self._pre_select_mode
+            else:
+                self._pre_select_mode = self.mode
+                self.mode = "select"
+            if self._mode_changed_cb is not None:
+                self._mode_changed_cb()
+            return
+
+        if key == Qt.Key.Key_Delete and self._selected:
             layer = self._get_active_path_layer()
             if layer:
                 cmd = RemovePathCommand(layer, self._selected)
                 self._command_stack.execute(cmd)
                 self._selected = None
                 self._notify_selection()
-        elif event.key() == Qt.Key.Key_Escape:
+        elif key == Qt.Key.Key_Escape:
             self._selected = None
             self._notify_selection()
+
+    # --- Placement staging (stage-then-commit workflow, place mode only) ---
+
+    def _notify_staged_changed(self) -> None:
+        if self._staged_changed_cb is None:
+            return
+        try:
+            self._staged_changed_cb(len(self._staged_paths))
+        except Exception:
+            pass
+
+    def has_staged(self) -> bool:
+        return bool(self._staged_paths)
+
+    def staged_count(self) -> int:
+        return len(self._staged_paths)
+
+    def discard_staged(self) -> None:
+        if not self._staged_paths:
+            return
+        self._staged_paths.clear()
+        self._notify_staged_changed()
+
+    def commit_staged(self) -> None:
+        """Flush every staged path into one CompoundCommand → single undo
+        step.  Links now occupied by a committed path are silently
+        skipped."""
+        if not self._staged_paths:
+            return
+        layer = self._get_active_path_layer()
+        if layer is None:
+            self._staged_paths.clear()
+            self._notify_staged_changed()
+            return
+        staged = list(self._staged_paths.values())
+        self._staged_paths.clear()
+        compound = CompoundCommand(f"Commit {len(staged)} staged path(s)")
+        for obj, bottom in staged:
+            if layer.get_path_at_edge(obj.hex_a(), obj.hex_b()) is not None:
+                continue
+            cmd = PlacePathCommand(layer, obj, bottom=bottom)
+            cmd.execute()
+            compound._commands.append(cmd)
+        if compound._commands:
+            self._command_stack.push_compound(compound)
+        self._notify_staged_changed()
+
+    def _paint_staged_overlay(
+        self,
+        painter: QPainter,
+        viewport_rect: QRectF,
+        layout: Layout,
+    ) -> None:
+        """Swap-in-place rendering of staged paths at 50 % opacity."""
+        if not self._staged_paths:
+            return
+        layer = self._get_active_path_layer()
+        if layer is None:
+            return
+        real = layer.paths
+        staged_by_key = {
+            obj.edge_key(): obj for (obj, _bottom) in self._staged_paths.values()
+        }
+        layer.paths = staged_by_key
+        painter.save()
+        painter.setOpacity(0.5)
+        try:
+            layer._paint_content(painter, viewport_rect, layout)
+        finally:
+            layer.paths = real
+            painter.restore()
 
     # --- Overlay rendering ---
 
@@ -688,41 +921,96 @@ class PathTool(Tool):
         zoom_scale = transform.m11() if transform.m11() > 0 else 1.0
         self._cached_inv_scale = 1.0 / zoom_scale
 
+        # Staged placement preview
+        self._paint_staged_overlay(painter, viewport_rect, layout)
+
         # Place mode: highlight hover link with accurate line style preview
         if self.mode == "place" and self._hover_link:
-            hex_c, direction = self._hover_link
-            neighbor = hex_neighbor(hex_c, direction)
-            c1x, c1y = hex_to_pixel(layout, hex_c)
-            c2x, c2y = hex_to_pixel(layout, neighbor)
-
-            preview_path = QPainterPath()
-            preview_path.moveTo(QPointF(c1x, c1y))
-            preview_path.lineTo(QPointF(c2x, c2y))
-
-            painter.save()
-            painter.setOpacity(0.5)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-
-            if self.bg_enabled:
-                bg_pen = PathLayer._make_pen(
-                    self.bg_color, self.bg_width, self.bg_line_type,
-                    self.bg_dash_length, self.bg_gap_length,
-                    self.bg_texture_id, self.bg_texture_zoom, self.bg_texture_rotation,
-                    self.bg_dash_cap,
+            # Full WYSIWYG hover preview via swap-in-place.  Construct a
+            # temp PathObject mirroring EVERY tool setting (fg, bg, bg2,
+            # random family, opacity, hardness, ring modes) and render
+            # through PathLayer._paint_content at 50 % opacity.
+            layer = self._get_active_path_layer()
+            if layer is not None:
+                hex_c, direction = self._hover_link
+                neighbor = hex_neighbor(hex_c, direction)
+                a = (hex_c.q, hex_c.r)
+                b = (neighbor.q, neighbor.r)
+                if a > b:
+                    a, b = b, a
+                preview_obj = PathObject(
+                    hex_a_q=a[0],
+                    hex_a_r=a[1],
+                    hex_b_q=b[0],
+                    hex_b_r=b[1],
+                    color=self.color,
+                    width=self.width,
+                    line_type=self.line_type,
+                    dash_length=self.dash_length,
+                    gap_length=self.gap_length,
+                    dash_cap=self.dash_cap,
+                    texture_id=self.texture_id,
+                    texture_zoom=self.texture_zoom,
+                    texture_rotation=self.texture_rotation,
+                    bg_enabled=self.bg_enabled,
+                    bg_color=self.bg_color,
+                    bg_width=self.bg_width,
+                    bg_line_type=self.bg_line_type,
+                    bg_dash_length=self.bg_dash_length,
+                    bg_gap_length=self.bg_gap_length,
+                    bg_dash_cap=self.bg_dash_cap,
+                    bg_texture_id=self.bg_texture_id,
+                    bg_texture_zoom=self.bg_texture_zoom,
+                    bg_texture_rotation=self.bg_texture_rotation,
+                    bg2_enabled=self.bg2_enabled,
+                    bg2_color=self.bg2_color,
+                    bg2_width=self.bg2_width,
+                    bg2_line_type=self.bg2_line_type,
+                    bg2_dash_length=self.bg2_dash_length,
+                    bg2_gap_length=self.bg2_gap_length,
+                    bg2_dash_cap=self.bg2_dash_cap,
+                    bg2_texture_id=self.bg2_texture_id,
+                    bg2_texture_zoom=self.bg2_texture_zoom,
+                    bg2_texture_rotation=self.bg2_texture_rotation,
+                    bg2_opacity=self.bg2_opacity,
+                    bg2_hardness=self.bg2_hardness,
+                    bg2_as_ring=self.bg2_as_ring,
+                    bg3_enabled=self.bg3_enabled,
+                    bg3_color=self.bg3_color,
+                    bg3_width=self.bg3_width,
+                    bg3_line_type=self.bg3_line_type,
+                    bg3_dash_length=self.bg3_dash_length,
+                    bg3_gap_length=self.bg3_gap_length,
+                    bg3_dash_cap=self.bg3_dash_cap,
+                    bg3_texture_id=self.bg3_texture_id,
+                    bg3_texture_zoom=self.bg3_texture_zoom,
+                    bg3_texture_rotation=self.bg3_texture_rotation,
+                    bg3_opacity=self.bg3_opacity,
+                    bg3_hardness=self.bg3_hardness,
+                    bg3_as_ring=self.bg3_as_ring,
+                    random=self.random,
+                    # Pre-rolled seed shared with mouse_press — WYSIWYG.
+                    random_seed=self._ensure_pending_random_seed(),
+                    random_amplitude=self.random_amplitude,
+                    random_distance=self.random_distance,
+                    random_endpoint=self.random_endpoint,
+                    random_jitter=self.random_jitter,
+                    random_offset=self.random_offset,
+                    opacity=self.opacity,
+                    bg_opacity=self.bg_opacity,
+                    bg_as_ring=self.bg_as_ring,
+                    hardness=self.hardness,
+                    bg_hardness=self.bg_hardness,
                 )
-                painter.setPen(bg_pen)
-                painter.drawPath(preview_path)
-
-            fg_pen = PathLayer._make_pen(
-                self.color, self.width, self.line_type,
-                self.dash_length, self.gap_length,
-                self.texture_id, self.texture_zoom, self.texture_rotation,
-                self.dash_cap,
-            )
-            painter.setPen(fg_pen)
-            painter.drawPath(preview_path)
-
-            painter.restore()
+                real = layer.paths
+                layer.paths = {preview_obj.edge_key(): preview_obj}
+                painter.save()
+                painter.setOpacity(0.5)
+                try:
+                    layer._paint_content(painter, viewport_rect, layout)
+                finally:
+                    layer.paths = real
+                    painter.restore()
 
         # Select mode: draw selection + control point handles
         if self.mode == "select" and self._selected:

@@ -43,6 +43,11 @@ class SketchLayer(Layer):
         super().__init__(name)
         self.objects: list[SketchObject] = []
         self._over_grid_count: int = 0  # cached count of draw_over_grid objects
+        # Secondary id → object index so get_by_id runs in O(1) instead of
+        # O(N).  Kept in sync by add/remove/insert methods.  Lazily
+        # rebuilt by _rebuild_id_index when the list is manipulated
+        # outside these entry points (e.g. deserialize).
+        self._id_index: dict[str, SketchObject] = {}
 
         # Layer-level shadow (applies to all objects as a group)
         self.shadow_enabled: bool = False
@@ -53,23 +58,46 @@ class SketchLayer(Layer):
         self.shadow_distance: float = 5.0
         self.shadow_spread: float = 0.0
         self.shadow_size: float = 5.0
+        # Bevel / emboss (layer-level)
+        self.bevel_enabled: bool = False
+        self.bevel_type: str = "inner"             # "inner" | "outer"
+        self.bevel_angle: float = 120.0
+        self.bevel_size: float = 3.0
+        self.bevel_depth: float = 0.5
+        self.bevel_highlight_color: str = "#ffffff"
+        self.bevel_highlight_opacity: float = 0.75
+        self.bevel_shadow_color: str = "#000000"
+        self.bevel_shadow_opacity: float = 0.75
+        # Structure (texture bump-map applied inside the Bevel composite)
+        self.structure_enabled: bool = False
+        self.structure_pattern_id: str | None = None
+        self.structure_scale: float = 1.0
+        self.structure_depth: float = 50.0
+        self.structure_invert: bool = False
 
     def _recount_over_grid(self) -> None:
         self._over_grid_count = sum(1 for o in self.objects if o.draw_over_grid)
 
+    def _rebuild_id_index(self) -> None:
+        """Rebuild the id → object dict from self.objects."""
+        self._id_index = {o.id: o for o in self.objects}
+
     def add_object(self, obj: SketchObject) -> None:
         self.objects.append(obj)
+        self._id_index[obj.id] = obj
         if obj.draw_over_grid:
             self._over_grid_count += 1
         self.mark_dirty()
 
     def remove_object(self, obj: SketchObject) -> None:
         self.objects = [o for o in self.objects if o.id != obj.id]
+        self._id_index.pop(obj.id, None)
         self._recount_over_grid()
         self.mark_dirty()
 
     def insert_object(self, index: int, obj: SketchObject) -> None:
         self.objects.insert(index, obj)
+        self._id_index[obj.id] = obj
         if obj.draw_over_grid:
             self._over_grid_count += 1
         self.mark_dirty()
@@ -81,9 +109,15 @@ class SketchLayer(Layer):
         return -1
 
     def get_by_id(self, obj_id: str) -> SketchObject | None:
-        for obj in self.objects:
-            if obj.id == obj_id:
-                return obj
+        # O(1) dict lookup — previously O(N) scan.  Falls back to list
+        # scan if the index is empty (e.g. just after deserialize);
+        # lazy-rebuilds the index on first miss so hot paths stay O(1).
+        hit = self._id_index.get(obj_id)
+        if hit is not None:
+            return hit
+        if not self._id_index and self.objects:
+            self._rebuild_id_index()
+            return self._id_index.get(obj_id)
         return None
 
     @property
@@ -113,15 +147,15 @@ class SketchLayer(Layer):
         """Paint the fill of a sketch object (color or texture)."""
         fill_type = getattr(obj, "fill_type", "color")
         if fill_type == "texture" and getattr(obj, "fill_texture_id", ""):
-            from app.io import texture_cache
-            image = texture_cache.get_texture_image(obj.fill_texture_id)
-            if image and not image.isNull():
+            from app.io.texture_cache import get_texture_pixmap
+            pm = get_texture_pixmap(obj.fill_texture_id)
+            if pm is not None:
                 brush_xf = QTransform()
                 if obj.fill_texture_rotation != 0.0:
                     brush_xf.rotate(obj.fill_texture_rotation)
                 if obj.fill_texture_zoom != 1.0:
                     brush_xf.scale(obj.fill_texture_zoom, obj.fill_texture_zoom)
-                brush = QBrush(QPixmap.fromImage(image))
+                brush = QBrush(pm)
                 brush.setTransform(brush_xf)
                 painter.setOpacity(obj.fill_opacity)
                 painter.setPen(Qt.PenStyle.NoPen)
@@ -169,63 +203,78 @@ class SketchLayer(Layer):
             if obj.fill_enabled and obj.shape_type != "line":
                 self._paint_obj_fill(painter, obj, path)
 
-            if obj.stroke_width > 0:
+            if obj.stroke_enabled and obj.stroke_width > 0:
                 painter.setPen(_make_stroke_pen(obj))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawPath(path)
 
             painter.restore()
 
-    def _paint_layer_shadow(
+    def _needs_composite(self) -> bool:
+        """True when any layer-level effect requires the off-screen composite path."""
+        gfx = self._gfx_effects_enabled
+        return gfx and (self.shadow_enabled or self.bevel_enabled or self.structure_enabled)
+
+    def _paint_composite(
         self, painter: QPainter, viewport_rect: QRectF, layout,
         over_grid: bool | None = None,
     ) -> None:
-        """Render layer-level shadow using off-screen composite."""
-        composite, screen_tl, device_scale = self._build_shadow_composite(
+        """Render all layer-level effects (shadow + bevel + structure) via composite."""
+        composite, screen_tl, device_scale, display_w, display_h = self._build_shadow_composite(
             painter, viewport_rect, layout,
             lambda p, vr, ly: self._paint_objects(p, vr, ly, filter_over_grid=over_grid),
         )
         if composite is None:
             return
+
+        display = composite
+        if self.structure_enabled and self.structure_pattern_id:
+            display = self._apply_structure_to_composite(
+                composite, zoom_scale=device_scale,
+            )
+
         painter.save()
         painter.resetTransform()
-        if self.shadow_type == "inner":
-            self._paint_inner_shadow(painter, composite, screen_tl, device_scale)
-        else:
-            self._paint_outer_shadow(painter, composite, screen_tl, device_scale)
+        sx, sy = screen_tl.x(), screen_tl.y()
+        if self.shadow_enabled and self.shadow_type == "outer":
+            self._paint_outer_shadow(painter, composite, screen_tl, device_scale, display_w, display_h)
+        if self.bevel_enabled and self.bevel_type == "outer":
+            self._paint_outer_bevel(painter, composite, sx, sy, device_scale, dst_w=display_w, dst_h=display_h)
+        self._blit_composite(painter, screen_tl, display, display_w, display_h)
+        if self.bevel_enabled and self.bevel_type == "inner":
+            self._paint_inner_bevel(painter, composite, sx, sy, device_scale, dst_w=display_w, dst_h=display_h)
+        if self.shadow_enabled and self.shadow_type == "inner":
+            self._paint_inner_shadow(painter, composite, screen_tl, device_scale, display_w, display_h)
         painter.restore()
+
+    # Keep backward-compatible private helper used by old paint_filtered path
+    def _paint_layer_shadow(
+        self, painter: QPainter, viewport_rect: QRectF, layout,
+        over_grid: bool | None = None,
+    ) -> None:
+        """Render layer-level shadow using off-screen composite (legacy helper)."""
+        self._paint_composite(painter, viewport_rect, layout, over_grid=over_grid)
 
     def paint_filtered(
         self, painter: QPainter, viewport_rect: QRectF, layout,
         over_grid: bool,
     ) -> None:
         """Paint only objects matching the over_grid flag."""
-        gfx = self._gfx_effects_enabled
-        is_inner = gfx and self.shadow_enabled and self.shadow_type == "inner"
+        needs = self._needs_composite()
 
-        # Outer shadow before content (only in under-grid pass)
-        if not over_grid and gfx and self.shadow_enabled and not is_inner:
-            self._paint_layer_shadow(painter, viewport_rect, layout, over_grid=over_grid)
+        if not over_grid and needs:
+            # Render all effects (outer shadow, bevel, body, inner shadow) in one shot
+            self._paint_composite(painter, viewport_rect, layout, over_grid=over_grid)
+            return
 
         self._paint_objects(painter, viewport_rect, layout, filter_over_grid=over_grid)
 
-        # Inner shadow after content (only in under-grid pass)
-        if not over_grid and is_inner:
-            self._paint_layer_shadow(painter, viewport_rect, layout, over_grid=over_grid)
-
     def paint(self, painter: QPainter, viewport_rect: QRectF, layout) -> None:
-        gfx = self._gfx_effects_enabled
-        is_inner = gfx and self.shadow_enabled and self.shadow_type == "inner"
-
-        # Outer shadow before content
-        if gfx and self.shadow_enabled and not is_inner:
-            self._paint_layer_shadow(painter, viewport_rect, layout)
+        if self._needs_composite():
+            self._paint_composite(painter, viewport_rect, layout)
+            return
 
         self._paint_objects(painter, viewport_rect, layout)
-
-        # Inner shadow after content
-        if is_inner:
-            self._paint_layer_shadow(painter, viewport_rect, layout)
 
     # --- Serialization ---
 
@@ -242,6 +291,23 @@ class SketchLayer(Layer):
         data["shadow_distance"] = round(self.shadow_distance, 1)
         data["shadow_spread"] = round(self.shadow_spread, 1)
         data["shadow_size"] = round(self.shadow_size, 1)
+        # Bevel/Structure sub-fields always written so disabled settings
+        # survive save/reload (user convenience).
+        data["bevel_enabled"] = self.bevel_enabled
+        data["bevel_type"] = self.bevel_type
+        data["bevel_angle"] = self.bevel_angle
+        data["bevel_size"] = self.bevel_size
+        data["bevel_depth"] = self.bevel_depth
+        data["bevel_highlight_color"] = self.bevel_highlight_color
+        data["bevel_highlight_opacity"] = self.bevel_highlight_opacity
+        data["bevel_shadow_color"] = self.bevel_shadow_color
+        data["bevel_shadow_opacity"] = self.bevel_shadow_opacity
+        data["structure_enabled"] = self.structure_enabled
+        if self.structure_pattern_id:
+            data["structure_pattern_id"] = self.structure_pattern_id
+        data["structure_scale"] = self.structure_scale
+        data["structure_depth"] = self.structure_depth
+        data["structure_invert"] = self.structure_invert
         return data
 
     @classmethod
@@ -258,6 +324,20 @@ class SketchLayer(Layer):
         layer.shadow_distance = data.get("shadow_distance", 5.0)
         layer.shadow_spread = data.get("shadow_spread", 0.0)
         layer.shadow_size = data.get("shadow_size", data.get("shadow_blur_radius", 5.0))
+        layer.bevel_enabled = bool(data.get("bevel_enabled", False))
+        layer.bevel_type = data.get("bevel_type", "inner")
+        layer.bevel_angle = float(data.get("bevel_angle", 120.0))
+        layer.bevel_size = float(data.get("bevel_size", 3.0))
+        layer.bevel_depth = float(data.get("bevel_depth", 0.5))
+        layer.bevel_highlight_color = data.get("bevel_highlight_color", "#ffffff")
+        layer.bevel_highlight_opacity = float(data.get("bevel_highlight_opacity", 0.75))
+        layer.bevel_shadow_color = data.get("bevel_shadow_color", "#000000")
+        layer.bevel_shadow_opacity = float(data.get("bevel_shadow_opacity", 0.75))
+        layer.structure_enabled = bool(data.get("structure_enabled", False))
+        layer.structure_pattern_id = data.get("structure_pattern_id") or data.get("structure_texture_id") or None
+        layer.structure_scale = float(data.get("structure_scale", 1.0))
+        layer.structure_depth = float(data.get("structure_depth", 50.0))
+        layer.structure_invert = bool(data.get("structure_invert", False))
 
         # Backward compat: layer-level draw_over_grid → apply to all objects
         layer_over_grid = data.get("draw_over_grid", False)

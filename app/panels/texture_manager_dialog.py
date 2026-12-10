@@ -49,18 +49,44 @@ class TextureManagerDialog(QDialog):
 
     catalog_changed = Signal()
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, initial_texture_id: str | None = None):
         super().__init__(parent)
         self.setWindowTitle("Texture Manager")
         self.setMinimumSize(520, 500)
 
         self._catalog: TextureCatalog = load_catalog()
         self._selected_texture: LibraryTexture | None = None
+        # Caller may pass the currently-active texture_id so the dialog
+        # opens with that texture pre-selected (filters narrowed, grid
+        # scrolled, button highlighted).
+        self._initial_texture_id: str | None = initial_texture_id
         self._thumb_cache: dict[str, QPixmap] = {}
         self._texture_buttons: dict[str, QPushButton] = {}
+        # Signature of the last rendered texture list — used to skip
+        # redundant rebuilds (e.g. when a filter is re-selected to the same
+        # value, or on repeated opens with no changes).
+        self._last_grid_signature: tuple[str, ...] | None = None
+        # Progressive thumbnail loader: button placeholders appear
+        # immediately; thumbs stream in batches so the dialog stays snappy
+        # even with hundreds of textures.
+        from PySide6.QtCore import QTimer
+        self._thumb_timer = QTimer(self)
+        self._thumb_timer.setSingleShot(False)
+        self._thumb_timer.setInterval(0)
+        self._thumb_timer.timeout.connect(self._load_next_thumb_batch)
+        self._thumb_pending: list[tuple[str, LibraryTexture]] = []
 
         self._build_ui()
         self._refresh()
+        # Pre-select the caller-provided texture (if any).  The dialog
+        # still opens with Game="All" + Category="All" filters — we
+        # only mark the texture as selected and scroll its tile into
+        # view.  Called AFTER the single _refresh() so we don't trigger
+        # a second grid rebuild that would overlap the progressive
+        # thumbnail loader from the first refresh (which visibly
+        # painted phantom thumbs onto the top-left tile).
+        if self._initial_texture_id:
+            self._finish_preselection(self._initial_texture_id)
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
@@ -121,6 +147,12 @@ class TextureManagerDialog(QDialog):
         self._search_edit.textChanged.connect(self._on_filter_changed)
         filter_layout.addWidget(self._search_edit, stretch=1)
 
+        # Live count of textures matching the current filter (mirrors
+        # the Asset Manager's filter row).
+        self._count_label = QLabel("")
+        self._count_label.setStyleSheet("color: #888; padding-left: 6px;")
+        filter_layout.addWidget(self._count_label)
+
         layout.addLayout(filter_layout)
 
         # --- Thumbnail grid (scrollable) ---
@@ -145,6 +177,10 @@ class TextureManagerDialog(QDialog):
         self._preview_label.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
         )
+        # Double-click opens a full-size preview of the selected texture.
+        self._preview_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._preview_label.setToolTip("Double-click to view the texture at full size")
+        self._preview_label.mouseDoubleClickEvent = self._on_preview_double_clicked
         preview_layout.addWidget(self._preview_label)
 
         self._info_label = QLabel("No texture selected")
@@ -210,73 +246,132 @@ class TextureManagerDialog(QDialog):
         return result
 
     def _rebuild_grid(self):
-        """Rebuild the thumbnail grid from filtered textures."""
+        """Rebuild the thumbnail grid from filtered textures.
+
+        Fast paths:
+          1. If the filter result is identical to the previous rebuild,
+             only the selection highlight is refreshed (no widget work).
+          2. Button placeholders are created immediately (fast); thumbnails
+             are loaded progressively via a QTimer so the UI stays
+             responsive even with hundreds of textures.
+        """
+        filtered = self._filtered_textures()
+        new_signature = tuple(t.id for t in filtered)
+        if new_signature == self._last_grid_signature:
+            self._update_selection_highlight()
+            return
+
+        self._thumb_timer.stop()
+        self._thumb_pending = []
+
         for btn in self._texture_buttons.values():
             self._grid_layout.removeWidget(btn)
             btn.deleteLater()
         self._texture_buttons.clear()
 
-        filtered = self._filtered_textures()
         for i, texture in enumerate(filtered):
-            btn = self._make_thumb_button(texture)
+            btn = self._make_empty_thumb_button(texture)
             row = i // _GRID_COLS
             col = i % _GRID_COLS
             self._grid_layout.addWidget(btn, row, col)
             self._texture_buttons[texture.id] = btn
+            self._thumb_pending.append((texture.id, texture))
 
+        self._last_grid_signature = new_signature
+        # Live "N textures of TOTAL" count — placed on the filter row.
+        # Only updated when the filter result actually changed (we're
+        # inside the non-fast-path branch already).
+        total = len(self._catalog.textures)
+        n = len(filtered)
+        self._count_label.setText(
+            f"{n} texture{'s' if n != 1 else ''}"
+            + (f" of {total}" if n != total else "")
+        )
         self._update_selection_highlight()
+        if self._thumb_pending:
+            self._thumb_timer.start()
 
-    def _make_thumb_button(self, texture: LibraryTexture) -> QToolButton:
-        """Create a thumbnail button for a texture."""
+    def _load_next_thumb_batch(self) -> None:
+        """Timer tick: load the next ~20 pending thumbnails."""
+        batch = self._thumb_pending[:20]
+        del self._thumb_pending[:20]
+        for tex_id, texture in batch:
+            btn = self._texture_buttons.get(tex_id)
+            if btn is None:
+                continue
+            pixmap = self._get_thumbnail(texture)
+            if pixmap:
+                btn.setIcon(QIcon(pixmap))
+                btn.setIconSize(QSize(_THUMB_SIZE, _THUMB_SIZE))
+        if not self._thumb_pending:
+            self._thumb_timer.stop()
+
+    def _make_empty_thumb_button(self, texture: LibraryTexture) -> QToolButton:
+        """Create a thumbnail button without the icon (icon loaded later)."""
         btn = QToolButton()
         btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
         btn.setFixedSize(_THUMB_SIZE + 16, _THUMB_SIZE + 30)
         game_info = f"  ({texture.game})" if texture.game else ""
-        btn.setToolTip(f"{texture.display_name}{game_info}\n{texture.category}")
-
-        pixmap = self._get_thumbnail(texture)
-        if pixmap:
-            btn.setIcon(QIcon(pixmap))
-            btn.setIconSize(QSize(_THUMB_SIZE, _THUMB_SIZE))
-
+        btn.setToolTip(
+            f"{texture.display_name}{game_info}\n{texture.category}\n"
+            "(Double-click for full preview)"
+        )
         btn.setText(texture.display_name[:10])
         btn.setStyleSheet("QToolButton { padding: 2px; }")
         btn.clicked.connect(
             lambda checked=False, t=texture: self._on_texture_clicked(t)
         )
+        from app.panels.tool_options.helpers import install_texture_doubleclick
+        install_texture_doubleclick(
+            btn,
+            lambda t=texture: t.file_path(),
+            lambda t=texture: t.display_name,
+        )
         return btn
 
     def _get_thumbnail(self, texture: LibraryTexture) -> QPixmap | None:
-        """Get or create a cached thumbnail for a texture."""
+        """Get or create a cached thumbnail for a texture (fast disk cache)."""
         if texture.id in self._thumb_cache:
             return self._thumb_cache[texture.id]
-
         if not texture.exists():
             return None
-
-        image = QImage(texture.file_path())
-        if image.isNull():
+        from app.io.texture_thumb_cache import load_thumb
+        pixmap = load_thumb(texture.file_path(), _THUMB_SIZE)
+        if pixmap is None:
             return None
-
-        scaled = image.scaled(
-            _THUMB_SIZE, _THUMB_SIZE,
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        pixmap = QPixmap.fromImage(scaled)
         self._thumb_cache[texture.id] = pixmap
         return pixmap
+
+    def _finish_preselection(self, texture_id: str) -> None:
+        """Mark the pre-selected texture as selected and scroll its
+        button into view.  Runs AFTER the single _refresh() that built
+        the grid under the correct filters."""
+        tex = next(
+            (t for t in self._catalog.textures if t.id == texture_id),
+            None,
+        )
+        if tex is None:
+            return
+        self._on_texture_clicked(tex)
+        btn = self._texture_buttons.get(tex.id)
+        if btn is not None and hasattr(self, "_scroll"):
+            try:
+                self._scroll.ensureWidgetVisible(btn, 40, 40)
+            except Exception:
+                pass
 
     def _on_texture_clicked(self, texture: LibraryTexture):
         """Select a texture."""
         self._selected_texture = texture
         self._update_selection_highlight()
         self._update_preview()
-        is_editable = not texture.builtin
-        self._rename_btn.setEnabled(is_editable)
-        self._game_btn.setEnabled(is_editable)
-        self._category_btn.setEnabled(is_editable)
-        self._delete_btn.setEnabled(is_editable)
+        # Built-in textures CAN now be renamed and recategorised via a
+        # per-user overrides file (`builtin_overrides.json`).  Only the
+        # file itself remains read-only, so Delete stays disabled.
+        self._rename_btn.setEnabled(True)
+        self._game_btn.setEnabled(True)
+        self._category_btn.setEnabled(True)
+        self._delete_btn.setEnabled(not texture.builtin)
         self._edit_btn.setEnabled(True)  # available for all textures (saves as new)
 
     def _update_selection_highlight(self):
@@ -321,6 +416,19 @@ class TextureManagerDialog(QDialog):
         """Rebuild grid when filter changes."""
         self._rebuild_grid()
 
+    def _on_preview_double_clicked(self, _event):
+        """Open the selected texture in a full-size preview dialog."""
+        tex = self._selected_texture
+        if tex is None or not tex.exists():
+            return
+        from app.panels.tool_options.helpers import TextureFullViewDialog
+        dlg = TextureFullViewDialog(
+            tex.file_path(),
+            title=tex.display_name,
+            parent=self,
+        )
+        dlg.exec()
+
     def _on_import(self):
         """Import one or more texture files."""
         paths, _ = QFileDialog.getOpenFileNames(
@@ -359,6 +467,7 @@ class TextureManagerDialog(QDialog):
                 self._selected_texture = texture
 
         self._thumb_cache.clear()
+        self._last_grid_signature = None
         self._refresh()
         self.catalog_changed.emit()
 
@@ -375,6 +484,7 @@ class TextureManagerDialog(QDialog):
             rename_texture(self._selected_texture.id, name.strip())
             self._selected_texture.display_name = name.strip()
             self._thumb_cache.pop(self._selected_texture.id, None)
+            self._last_grid_signature = None
             self._refresh()
             self.catalog_changed.emit()
 
@@ -454,6 +564,7 @@ class TextureManagerDialog(QDialog):
         )
         if reply == QMessageBox.StandardButton.Yes:
             self._thumb_cache.pop(self._selected_texture.id, None)
+            self._last_grid_signature = None
             delete_texture(self._selected_texture.id)
             self._selected_texture = None
             self._rename_btn.setEnabled(False)

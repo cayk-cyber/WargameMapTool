@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMessageBox,
     QPushButton,
+    QSlider,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -130,12 +131,11 @@ class HexPreviewWidget(QWidget):
             painter.setClipRect(bounds, Qt.ClipOperation.IntersectClip)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(self._fill_color)
-            for col in range(preview.width):
-                for row in range(preview.height):
-                    hex_axial = offset_to_axial(col, row, preview.first_row_offset, preview.orientation)
-                    corners = hex_corners(layout, hex_axial)
-                    polygon = QPolygonF([QPointF(c[0], c[1]) for c in corners])
-                    painter.drawPolygon(polygon)
+            # Use get_all_hexes so the staggered-edge extras are previewed too.
+            for hex_axial in preview.get_all_hexes():
+                corners = hex_corners(layout, hex_axial)
+                polygon = QPolygonF([QPointF(c[0], c[1]) for c in corners])
+                painter.drawPolygon(polygon)
             painter.restore()
 
         # 3. Grid overlay (hex lines, dots, coordinates)
@@ -150,6 +150,12 @@ class NewMapDialog(QDialog):
         super().__init__(parent)
         self._settings_only = settings_only
         self._fill_color = QColor("#c3d89b")
+        # Base config holds the fields that the dialog UI does NOT
+        # expose (canvas_bg_color, show_grid, global_lighting_*,
+        # grain_*).  It is replaced by _apply_config() when a preset
+        # or the current project's config is loaded, and re-applied in
+        # _build_config() so those fields survive the UI round-trip.
+        self._base_config = HexGridConfig()
         self.setWindowTitle("Map Settings" if settings_only else "New Map")
         self.setMinimumSize(1050, 780)
 
@@ -242,10 +248,33 @@ class NewMapDialog(QDialog):
         self._width_spin.setValue(20)
         grid_form.addRow("Columns (Width):", self._width_spin)
 
+        # Anchor combo: which side gets added-to / removed-from on width change.
+        # Only meaningful in settings_only mode (resizing an existing map).
+        self._col_anchor_combo = QComboBox()
+        self._col_anchor_combo.addItem("Add/Remove on Right", "right")
+        self._col_anchor_combo.addItem("Add/Remove on Left", "left")
+        self._col_anchor_combo.setToolTip(
+            "When resizing, choose whether new columns appear on the right "
+            "(default) or left side of the map. Existing content shifts "
+            "accordingly."
+        )
+
         self._height_spin = QSpinBox()
         self._height_spin.setRange(1, 100)
         self._height_spin.setValue(20)
         grid_form.addRow("Rows (Height):", self._height_spin)
+
+        self._row_anchor_combo = QComboBox()
+        self._row_anchor_combo.addItem("Add/Remove on Bottom", "bottom")
+        self._row_anchor_combo.addItem("Add/Remove on Top", "top")
+        self._row_anchor_combo.setToolTip(
+            "When resizing, choose whether new rows appear on the bottom "
+            "(default) or top of the map. Existing content shifts accordingly."
+        )
+
+        if settings_only:
+            grid_form.addRow("Column Side:", self._col_anchor_combo)
+            grid_form.addRow("Row Side:", self._row_anchor_combo)
 
         self._orientation_combo = QComboBox()
         self._orientation_combo.addItem("Upright (Pointy-Top)", "pointy")
@@ -257,6 +286,18 @@ class NewMapDialog(QDialog):
         self._first_row_combo.addItem("Offset Down (Even)", "even")
         self._first_row_combo.addItem("Offset Up (Odd)", "odd")
         grid_form.addRow("First Row:", self._first_row_combo)
+
+        self._staggered_edge_cb = QCheckBox("Staggered edge")
+        self._staggered_edge_cb.setToolTip(
+            "Every other column (Flat-Top) or row (Pointy-Top) gets one "
+            "extra hex at its end, producing the classic 'staggered' map "
+            "outline used in many wargames.\n\n"
+            "Flat-Top + Offset Up   -> extra hex on columns 1, 3, 5, …\n"
+            "Flat-Top + Offset Down -> extra hex on columns 2, 4, 6, …\n"
+            "Pointy-Top + Offset Up   -> extra hex on rows 1, 3, 5, …\n"
+            "Pointy-Top + Offset Down -> extra hex on rows 2, 4, 6, …"
+        )
+        grid_form.addRow(self._staggered_edge_cb)
 
         left_col.addWidget(grid_group)
 
@@ -381,10 +422,28 @@ class NewMapDialog(QDialog):
         self._coord_offset_spin.setEnabled(False)
         coords_form.addRow("Y-Offset:", self._coord_offset_spin)
 
+        self._coord_offset_x_spin = QDoubleSpinBox()
+        self._coord_offset_x_spin.setRange(-0.5, 0.5)
+        self._coord_offset_x_spin.setSingleStep(0.05)
+        self._coord_offset_x_spin.setValue(0.0)
+        self._coord_offset_x_spin.setEnabled(False)
+        coords_form.addRow("X-Offset:", self._coord_offset_x_spin)
+
+        self._coord_rotation_combo = QComboBox()
+        self._coord_rotation_combo.addItem("None", 0)
+        self._coord_rotation_combo.addItem("90° Right", 90)
+        self._coord_rotation_combo.addItem("180°", 180)
+        self._coord_rotation_combo.addItem("90° Left", 270)
+        self._coord_rotation_combo.setEnabled(False)
+        coords_form.addRow("Rotation:", self._coord_rotation_combo)
+
         self._coord_format_combo = QComboBox()
         self._coord_format_combo.addItem("0101", "numeric")
         self._coord_format_combo.addItem("01.01", "numeric_dot")
         self._coord_format_combo.addItem("A1", "letter")
+        self._coord_format_combo.addItem(
+            "A1, B1 … Z1, AA1, BB1 … ZZ1", "letter_rep",
+        )
         self._coord_format_combo.addItem("1,1", "plain")
         self._coord_format_combo.setCurrentIndex(1)  # Default: 01.01
         self._coord_format_combo.setEnabled(False)
@@ -410,12 +469,49 @@ class NewMapDialog(QDialog):
         self._coord_opacity_spin.setEnabled(False)
         coords_form.addRow("Opacity:", self._coord_opacity_spin)
 
+        # --- Coordinate stroke (outline around glyphs) -------------------
+        self._coord_stroke_cb = QCheckBox("Stroke")
+        self._coord_stroke_cb.setToolTip(
+            "Draw a stroke (outline) around each coordinate label so it stays\n"
+            "readable against any background colour."
+        )
+        self._coord_stroke_cb.setEnabled(False)
+        coords_form.addRow(self._coord_stroke_cb)
+
+        self._coord_stroke_color = QColor(255, 255, 255)
+        self._coord_stroke_color_btn = QPushButton()
+        self._coord_stroke_color_btn.setFixedSize(40, 25)
+        self._update_color_btn(self._coord_stroke_color_btn, self._coord_stroke_color)
+        self._coord_stroke_color_btn.clicked.connect(lambda: self._pick_color("coord_stroke"))
+        self._coord_stroke_color_btn.setEnabled(False)
+        coords_form.addRow("Stroke Color:", self._coord_stroke_color_btn)
+
+        self._coord_stroke_width_spin = QDoubleSpinBox()
+        self._coord_stroke_width_spin.setRange(0.1, 10.0)
+        self._coord_stroke_width_spin.setSingleStep(0.1)
+        self._coord_stroke_width_spin.setDecimals(1)
+        self._coord_stroke_width_spin.setValue(2.0)
+        self._coord_stroke_width_spin.setSuffix(" px")
+        self._coord_stroke_width_spin.setEnabled(False)
+        coords_form.addRow("Stroke Width:", self._coord_stroke_width_spin)
+
         self._show_coords_cb.toggled.connect(self._coord_pos_combo.setEnabled)
         self._show_coords_cb.toggled.connect(self._coord_offset_spin.setEnabled)
+        self._show_coords_cb.toggled.connect(self._coord_offset_x_spin.setEnabled)
+        self._show_coords_cb.toggled.connect(self._coord_rotation_combo.setEnabled)
         self._show_coords_cb.toggled.connect(self._coord_format_combo.setEnabled)
         self._show_coords_cb.toggled.connect(self._coord_font_scale_spin.setEnabled)
         self._show_coords_cb.toggled.connect(self._coord_start_one_cb.setEnabled)
         self._show_coords_cb.toggled.connect(self._coord_opacity_spin.setEnabled)
+        self._show_coords_cb.toggled.connect(self._coord_stroke_cb.setEnabled)
+        # The stroke sub-widgets follow BOTH the "show coords" toggle AND
+        # the stroke checkbox — hide colour/width when stroke is off.
+        def _sync_stroke_widgets(_=None):
+            on = self._show_coords_cb.isChecked() and self._coord_stroke_cb.isChecked()
+            self._coord_stroke_color_btn.setEnabled(on)
+            self._coord_stroke_width_spin.setEnabled(on)
+        self._show_coords_cb.toggled.connect(_sync_stroke_widgets)
+        self._coord_stroke_cb.toggled.connect(_sync_stroke_widgets)
 
         mid_col.addWidget(coords_group)
         mid_col.addStretch()
@@ -455,6 +551,17 @@ class NewMapDialog(QDialog):
         self._border_fill_cb.setEnabled(False)
         border_form.addRow(self._border_fill_cb)
 
+        # Fill mode: "Color" uses the colour button; "Texture" uses a
+        # texture picked from the texture library (with a Zoom slider).
+        # The widgets of the inactive mode are greyed out.
+        self._border_fill_mode_combo = QComboBox()
+        self._border_fill_mode_combo.addItems(["Color", "Texture"])
+        self._border_fill_mode_combo.setEnabled(False)
+        self._border_fill_mode_combo.currentTextChanged.connect(
+            self._on_border_fill_mode_changed,
+        )
+        border_form.addRow("Fill Mode:", self._border_fill_mode_combo)
+
         self._border_fill_color = QColor(255, 255, 255)
         self._border_fill_color_btn = QPushButton()
         self._border_fill_color_btn.setFixedSize(40, 25)
@@ -462,6 +569,48 @@ class NewMapDialog(QDialog):
         self._border_fill_color_btn.clicked.connect(lambda: self._pick_color("border_fill"))
         self._border_fill_color_btn.setEnabled(False)
         border_form.addRow("Fill Color:", self._border_fill_color_btn)
+
+        # Texture picker row: short id/name label + "Choose…" button.
+        self._border_fill_texture_id = ""
+        tex_row = QHBoxLayout()
+        self._border_fill_texture_label = QLabel("(none)")
+        self._border_fill_texture_label.setMinimumWidth(100)
+        tex_row.addWidget(self._border_fill_texture_label, stretch=1)
+        self._border_fill_texture_btn = QPushButton("Choose…")
+        self._border_fill_texture_btn.setEnabled(False)
+        self._border_fill_texture_btn.clicked.connect(self._on_pick_border_fill_texture)
+        tex_row.addWidget(self._border_fill_texture_btn)
+        tex_row_widget = QWidget()
+        tex_row_widget.setLayout(tex_row)
+        tex_row.setContentsMargins(0, 0, 0, 0)
+        border_form.addRow("Fill Texture:", tex_row_widget)
+
+        # Texture zoom: slider + spin pair, synced both ways.
+        # Slider range 5..1000 maps to 0.05..10.00 (× 100).
+        zoom_row = QHBoxLayout()
+        zoom_row.setContentsMargins(0, 0, 0, 0)
+        self._border_fill_tex_zoom_slider = QSlider(Qt.Orientation.Horizontal)
+        self._border_fill_tex_zoom_slider.setRange(5, 1000)
+        self._border_fill_tex_zoom_slider.setValue(100)
+        self._border_fill_tex_zoom_slider.setEnabled(False)
+        self._border_fill_tex_zoom_slider.valueChanged.connect(
+            self._on_border_fill_tex_zoom_slider,
+        )
+        zoom_row.addWidget(self._border_fill_tex_zoom_slider, stretch=1)
+        self._border_fill_tex_zoom_spin = QDoubleSpinBox()
+        self._border_fill_tex_zoom_spin.setRange(0.05, 10.0)
+        self._border_fill_tex_zoom_spin.setSingleStep(0.05)
+        self._border_fill_tex_zoom_spin.setDecimals(2)
+        self._border_fill_tex_zoom_spin.setValue(1.0)
+        self._border_fill_tex_zoom_spin.setFixedWidth(65)
+        self._border_fill_tex_zoom_spin.setEnabled(False)
+        self._border_fill_tex_zoom_spin.valueChanged.connect(
+            self._on_border_fill_tex_zoom_spin,
+        )
+        zoom_row.addWidget(self._border_fill_tex_zoom_spin)
+        zoom_row_widget = QWidget()
+        zoom_row_widget.setLayout(zoom_row)
+        border_form.addRow("Texture Zoom:", zoom_row_widget)
 
         self._show_border_cb.toggled.connect(self._on_border_toggled)
         self._border_fill_cb.toggled.connect(self._on_border_fill_toggled)
@@ -612,9 +761,12 @@ class NewMapDialog(QDialog):
         self._coord_pos_combo.currentIndexChanged.connect(self._update_preview)
         self._coord_format_combo.currentIndexChanged.connect(self._update_preview)
         self._coord_offset_spin.valueChanged.connect(self._update_preview)
+        self._coord_offset_x_spin.valueChanged.connect(self._update_preview)
+        self._coord_rotation_combo.currentIndexChanged.connect(self._update_preview)
         self._coord_font_scale_spin.valueChanged.connect(self._update_preview)
         self._coord_start_one_cb.toggled.connect(self._update_preview)
         self._half_hexes_cb.toggled.connect(self._update_preview)
+        self._staggered_edge_cb.toggled.connect(self._update_preview)
         self._show_border_cb.toggled.connect(self._update_preview)
         self._border_margin_spin.valueChanged.connect(self._update_preview)
         self._border_fill_cb.toggled.connect(self._update_preview)
@@ -628,6 +780,8 @@ class NewMapDialog(QDialog):
         self._grid_opacity_spin.valueChanged.connect(self._update_preview)
         self._dot_opacity_spin.valueChanged.connect(self._update_preview)
         self._coord_opacity_spin.valueChanged.connect(self._update_preview)
+        self._coord_stroke_cb.toggled.connect(self._update_preview)
+        self._coord_stroke_width_spin.valueChanged.connect(self._update_preview)
 
         # Initial preview
         self._update_preview()
@@ -635,9 +789,16 @@ class NewMapDialog(QDialog):
     # --- Config build / apply ---
 
     def _build_config(self) -> HexGridConfig:
-        """Build a HexGridConfig from current dialog values."""
+        """Build a HexGridConfig from current dialog values.
+
+        Fields NOT exposed by the dialog UI (canvas_bg_color, show_grid,
+        global_lighting_*, grain_*) are preserved from
+        ``self._base_config`` so loading a preset — or editing an
+        existing project — keeps those settings intact.
+        """
         hex_size_mm = self._hex_size_spin.value()
         hex_size_px = HexGridConfig.mm_to_pixel_size(hex_size_mm)
+        base = self._base_config
 
         return HexGridConfig(
             hex_size=hex_size_px,
@@ -655,14 +816,27 @@ class NewMapDialog(QDialog):
             coord_position=self._coord_pos_combo.currentData(),
             coord_format=self._coord_format_combo.currentData(),
             coord_offset_y=self._coord_offset_spin.value(),
+            coord_offset_x=self._coord_offset_x_spin.value(),
+            coord_rotation=int(self._coord_rotation_combo.currentData()),
             coord_font_scale=self._coord_font_scale_spin.value(),
             coord_start_one=self._coord_start_one_cb.isChecked(),
+            coord_stroke_enabled=self._coord_stroke_cb.isChecked(),
+            coord_stroke_color=QColor(self._coord_stroke_color),
+            coord_stroke_width=float(self._coord_stroke_width_spin.value()),
             show_border=self._show_border_cb.isChecked(),
             border_color=QColor(self._border_color),
             border_margin=self._border_margin_spin.value(),
             border_fill=self._border_fill_cb.isChecked(),
             border_fill_color=QColor(self._border_fill_color),
+            border_fill_mode=(
+                "texture"
+                if self._border_fill_mode_combo.currentText() == "Texture"
+                else "color"
+            ),
+            border_fill_texture_id=self._border_fill_texture_id,
+            border_fill_texture_zoom=self._border_fill_tex_zoom_spin.value(),
             half_hexes=self._half_hexes_cb.isChecked(),
+            staggered_edge=self._staggered_edge_cb.isChecked(),
             grid_style=self._grid_style_combo.currentData(),
             center_dot_outline=self._dot_outline_cb.isChecked(),
             center_dot_outline_width=self._dot_outline_width_spin.value(),
@@ -679,10 +853,29 @@ class NewMapDialog(QDialog):
             megahex_offset_q=self._megahex_offset_q_spin.value(),
             megahex_offset_r=self._megahex_offset_r_spin.value(),
             default_fill_color=self._fill_color.name() if not self._settings_only else "",
+            # Preserve fields NOT exposed by this dialog's UI — they
+            # are set by other dialogs (View menu, Global Lighting) but
+            # saved WITH the preset, so they must survive the round-trip.
+            canvas_bg_color=QColor(base.canvas_bg_color),
+            show_grid=base.show_grid,
+            global_lighting_enabled=base.global_lighting_enabled,
+            global_lighting_color=QColor(base.global_lighting_color),
+            global_lighting_opacity=base.global_lighting_opacity,
+            grain_enabled=base.grain_enabled,
+            grain_intensity=base.grain_intensity,
+            grain_scale=base.grain_scale,
+            grain_monochrome=base.grain_monochrome,
+            grain_seed=base.grain_seed,
         )
 
     def _apply_config(self, config: HexGridConfig) -> None:
-        """Populate all UI widgets from a HexGridConfig."""
+        """Populate all UI widgets from a HexGridConfig.
+
+        Also stores the config as ``self._base_config`` so that non-UI
+        fields (canvas_bg_color, show_grid, global_lighting_*, grain_*)
+        survive the round-trip when _build_config() is called on OK.
+        """
+        self._base_config = config
         self._hex_size_spin.setValue(config.hex_size_mm)
         self._width_spin.setValue(config.width)
         self._height_spin.setValue(config.height)
@@ -714,8 +907,16 @@ class NewMapDialog(QDialog):
             self._coord_pos_combo.setCurrentIndex(idx)
 
         self._coord_offset_spin.setValue(config.coord_offset_y)
+        self._coord_offset_x_spin.setValue(getattr(config, "coord_offset_x", 0.0))
+        rot_idx = self._coord_rotation_combo.findData(int(getattr(config, "coord_rotation", 0)))
+        if rot_idx >= 0:
+            self._coord_rotation_combo.setCurrentIndex(rot_idx)
         self._coord_font_scale_spin.setValue(config.coord_font_scale)
         self._coord_start_one_cb.setChecked(config.coord_start_one)
+        self._coord_stroke_cb.setChecked(bool(getattr(config, "coord_stroke_enabled", False)))
+        self._coord_stroke_color = QColor(getattr(config, "coord_stroke_color", QColor(255, 255, 255)))
+        self._update_color_btn(self._coord_stroke_color_btn, self._coord_stroke_color)
+        self._coord_stroke_width_spin.setValue(float(getattr(config, "coord_stroke_width", 2.0)))
 
         idx = self._coord_format_combo.findData(config.coord_format)
         if idx >= 0:
@@ -735,6 +936,7 @@ class NewMapDialog(QDialog):
         self._coord_opacity_spin.setValue(config.coord_opacity)
 
         self._half_hexes_cb.setChecked(config.half_hexes)
+        self._staggered_edge_cb.setChecked(bool(getattr(config, "staggered_edge", False)))
         self._show_border_cb.setChecked(config.show_border)
         self._border_color = QColor(config.border_color)
         self._update_color_btn(self._border_color_btn, self._border_color)
@@ -742,6 +944,31 @@ class NewMapDialog(QDialog):
         self._border_fill_cb.setChecked(config.border_fill)
         self._border_fill_color = QColor(config.border_fill_color)
         self._update_color_btn(self._border_fill_color_btn, self._border_fill_color)
+        mode_label = (
+            "Texture"
+            if getattr(config, "border_fill_mode", "color") == "texture"
+            else "Color"
+        )
+        idx = self._border_fill_mode_combo.findText(mode_label)
+        if idx >= 0:
+            self._border_fill_mode_combo.setCurrentIndex(idx)
+        self._border_fill_texture_id = getattr(config, "border_fill_texture_id", "")
+        if self._border_fill_texture_id:
+            from app.io.texture_library import load_catalog
+            tex = load_catalog().find_by_id(self._border_fill_texture_id)
+            self._border_fill_texture_label.setText(
+                tex.display_name if tex else "(missing)",
+            )
+        else:
+            self._border_fill_texture_label.setText("(none)")
+        zoom_val = float(getattr(config, "border_fill_texture_zoom", 1.0))
+        self._border_fill_tex_zoom_spin.blockSignals(True)
+        self._border_fill_tex_zoom_spin.setValue(zoom_val)
+        self._border_fill_tex_zoom_spin.blockSignals(False)
+        self._border_fill_tex_zoom_slider.blockSignals(True)
+        self._border_fill_tex_zoom_slider.setValue(int(round(zoom_val * 100)))
+        self._border_fill_tex_zoom_slider.blockSignals(False)
+        self._refresh_border_enables()
 
         # Megahexes
         self._megahex_cb.setChecked(config.megahex_enabled)
@@ -756,12 +983,16 @@ class NewMapDialog(QDialog):
         self._megahex_offset_r_spin.setValue(config.megahex_offset_r)
         self._megahex_opacity_spin.setValue(config.megahex_opacity)
 
-        # Apply preset default fill color if present (only in new-map mode)
-        if config.default_fill_color and not self._settings_only:
-            c = QColor(config.default_fill_color)
-            if c.isValid():
-                self._fill_color = c
-                self._update_color_btn(self._fill_color_btn, c)
+        # Apply preset default fill color (new-map mode only).  ALWAYS
+        # reset to a known value — otherwise loading preset B after
+        # preset A would keep A's fill color when B has no
+        # default_fill_color (empty strings are stripped on serialize).
+        if not self._settings_only:
+            c = QColor(config.default_fill_color) if config.default_fill_color else QColor()
+            if not c.isValid():
+                c = QColor("#c3d89b")  # dialog default
+            self._fill_color = c
+            self._update_color_btn(self._fill_color_btn, c)
 
         self._update_preview()
 
@@ -772,6 +1003,16 @@ class NewMapDialog(QDialog):
     def get_fill_color(self) -> QColor:
         """Return the selected fill color for all hexes."""
         return QColor(self._fill_color)
+
+    def get_resize_anchor(self) -> tuple[str, str]:
+        """Return (col_anchor, row_anchor) where each value is one of
+        'left'/'right' (cols) or 'top'/'bottom' (rows).
+
+        Only meaningful in settings_only mode when resizing an existing map.
+        """
+        col = self._col_anchor_combo.currentData() or "right"
+        row = self._row_anchor_combo.currentData() or "bottom"
+        return col, row
 
     # --- Preview ---
 
@@ -832,6 +1073,7 @@ class NewMapDialog(QDialog):
             show_border=self._show_border_cb.isChecked(),
             border_margin=self._border_margin_spin.value(),
             half_hexes=False,
+            staggered_edge=self._staggered_edge_cb.isChecked(),
         )
         bounds = config.get_effective_bounds()
         return bounds.width() / MM_TO_PX, bounds.height() / MM_TO_PX
@@ -970,6 +1212,11 @@ class NewMapDialog(QDialog):
             if color.isValid():
                 self._dot_outline_color = color
                 self._update_color_btn(self._dot_outline_color_btn, color)
+        elif which == "coord_stroke":
+            color = QColorDialog.getColor(self._coord_stroke_color, self, "Coord Stroke Color")
+            if color.isValid():
+                self._coord_stroke_color = color
+                self._update_color_btn(self._coord_stroke_color_btn, color)
         elif which == "border_fill":
             color = QColorDialog.getColor(self._border_fill_color, self, "Border Fill Color")
             if color.isValid():
@@ -1004,28 +1251,83 @@ class NewMapDialog(QDialog):
         if checked:
             self._show_border_cb.setChecked(False)
         self._show_border_cb.setEnabled(not checked)
-        # M15: when unchecking half-hexes, restore border controls based on current border state
-        border_on = self._show_border_cb.isChecked()
-        self._border_color_btn.setEnabled(border_on)
-        self._border_margin_spin.setEnabled(border_on)
-        self._border_fill_cb.setEnabled(border_on)
-        self._border_fill_color_btn.setEnabled(border_on and self._border_fill_cb.isChecked())
+        # When unchecking half-hexes, restore border controls based on current border state
+        self._refresh_border_enables()
 
     def _on_border_toggled(self, checked: bool):
         """Border and half hexes are mutually exclusive."""
         if checked:
             self._half_hexes_cb.setChecked(False)
         self._half_hexes_cb.setEnabled(not checked)
-        self._border_color_btn.setEnabled(checked)
-        self._border_margin_spin.setEnabled(checked)
-        self._border_fill_cb.setEnabled(checked)
-        fill_enabled = checked and self._border_fill_cb.isChecked()
-        self._border_fill_color_btn.setEnabled(fill_enabled)
+        self._refresh_border_enables()
 
     def _on_border_fill_toggled(self, checked: bool):
-        self._border_fill_color_btn.setEnabled(
-            checked and self._show_border_cb.isChecked()
+        self._refresh_border_enables()
+
+    def _on_border_fill_mode_changed(self, _text: str = "") -> None:
+        self._refresh_border_enables()
+        self._update_preview()
+
+    def _refresh_border_enables(self) -> None:
+        """Centralised enable/disable logic for every widget in the
+        Border / Edges group — grey-out unreachable rows depending on
+        show_border + fill + fill_mode + shadow state.  Prevents us
+        from forgetting a widget when a new toggle is added."""
+        border_on = self._show_border_cb.isChecked()
+        self._border_color_btn.setEnabled(border_on)
+        self._border_margin_spin.setEnabled(border_on)
+        self._border_fill_cb.setEnabled(border_on)
+        fill_on = border_on and self._border_fill_cb.isChecked()
+        self._border_fill_mode_combo.setEnabled(fill_on)
+        mode = self._border_fill_mode_combo.currentText()
+        color_mode = (mode == "Color")
+        tex_mode = (mode == "Texture")
+        # Grey the inactive fill-mode's widgets even when fill itself is on.
+        self._border_fill_color_btn.setEnabled(fill_on and color_mode)
+        self._border_fill_texture_btn.setEnabled(fill_on and tex_mode)
+        self._border_fill_tex_zoom_slider.setEnabled(fill_on and tex_mode)
+        self._border_fill_tex_zoom_spin.setEnabled(fill_on and tex_mode)
+
+    def _on_pick_border_fill_texture(self) -> None:
+        """Open the thumbnail-grid texture picker to let the user select
+        a texture for the border fill."""
+        from app.io.texture_library import load_catalog
+        from app.panels.random_map_dialog import TexturePickerDialog
+        catalog = load_catalog()
+        if not catalog.textures:
+            QMessageBox.information(
+                self, "No Textures",
+                "The texture library is empty.  Add textures via "
+                "Edit > Textures… first.",
+            )
+            return
+        dlg = TexturePickerDialog(
+            self, selected_id=self._border_fill_texture_id or None,
         )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        tex = dlg.selected_texture
+        if tex is None:
+            # "Clear (No Texture)" was pressed
+            self._border_fill_texture_id = ""
+            self._border_fill_texture_label.setText("(none)")
+        else:
+            self._border_fill_texture_id = tex.id
+            self._border_fill_texture_label.setText(tex.display_name)
+        self._update_preview()
+
+    def _on_border_fill_tex_zoom_slider(self, raw: int) -> None:
+        val = raw / 100.0
+        self._border_fill_tex_zoom_spin.blockSignals(True)
+        self._border_fill_tex_zoom_spin.setValue(val)
+        self._border_fill_tex_zoom_spin.blockSignals(False)
+        self._update_preview()
+
+    def _on_border_fill_tex_zoom_spin(self, val: float) -> None:
+        self._border_fill_tex_zoom_slider.blockSignals(True)
+        self._border_fill_tex_zoom_slider.setValue(int(round(val * 100)))
+        self._border_fill_tex_zoom_slider.blockSignals(False)
+        self._update_preview()
 
     def _update_color_btn(self, btn: QPushButton, color: QColor):
         btn.setStyleSheet(

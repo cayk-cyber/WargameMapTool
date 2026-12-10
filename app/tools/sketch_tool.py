@@ -95,9 +95,12 @@ class SketchTool(Tool):
         self._project = project
         self._command_stack = command_stack
         self.mode: str = "draw"  # "draw" or "select"
+        self._pre_select_mode: str = "draw"
+        self._mode_changed_cb = None  # type: ignore[assignment]
 
         # Drawing settings
         self.shape_type: str = "rect"
+        self.stroke_enabled: bool = True
         self.stroke_color: str = "#000000"
         self.stroke_width: float = 2.0
         self.stroke_type: str = "solid"
@@ -106,7 +109,7 @@ class SketchTool(Tool):
         self.stroke_cap: str = "round"
         self.fill_enabled: bool = False
         self.fill_color: str = "#ffff00"
-        self.fill_opacity: float = 0.3
+        self.fill_opacity: float = 1.0
         self.fill_type: str = "color"
         self.fill_texture_id: str = ""
         self.fill_texture_zoom: float = 1.0
@@ -154,6 +157,7 @@ class SketchTool(Tool):
         """Reset all user-facing settings to constructor defaults."""
         self.mode = "draw"
         self.shape_type = "rect"
+        self.stroke_enabled = True
         self.stroke_color = "#000000"
         self.stroke_width = 2.0
         self.stroke_type = "solid"
@@ -162,7 +166,7 @@ class SketchTool(Tool):
         self.stroke_cap = "round"
         self.fill_enabled = False
         self.fill_color = "#ffff00"
-        self.fill_opacity = 0.3
+        self.fill_opacity = 1.0
         self.fill_type = "color"
         self.fill_texture_id = ""
         self.fill_texture_zoom = 1.0
@@ -358,6 +362,16 @@ class SketchTool(Tool):
                     self._command_stack.execute(cmd)
 
         else:  # select mode
+            if event.button() == Qt.MouseButton.RightButton:
+                hit = layer.hit_test(wx, wy)
+                if hit:
+                    cmd = RemoveSketchCommand(layer, hit)
+                    self._command_stack.execute(cmd)
+                    if self._selected and self._selected.id == hit.id:
+                        self._selected = None
+                        self._interaction = None
+                        self._notify_selection()
+                return
             if event.button() != Qt.MouseButton.LeftButton:
                 return
 
@@ -391,6 +405,26 @@ class SketchTool(Tool):
                         self._freehand_points.append((wx, wy))
             else:
                 sx, sy = self._snap(wx, wy)
+                # Shift = constrain rect to square / ellipse to circle / line
+                # to 15° increments.  Uses draw_start as the anchor.
+                if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                    ax, ay = self._draw_start
+                    if self.shape_type in ("rect", "ellipse"):
+                        dx = sx - ax
+                        dy = sy - ay
+                        size = max(abs(dx), abs(dy))
+                        sx = ax + (size if dx >= 0 else -size)
+                        sy = ay + (size if dy >= 0 else -size)
+                    elif self.shape_type == "line":
+                        dx = sx - ax
+                        dy = sy - ay
+                        length = math.hypot(dx, dy)
+                        if length > 0.0:
+                            angle = math.atan2(dy, dx)
+                            step = math.radians(15.0)
+                            snapped = round(angle / step) * step
+                            sx = ax + math.cos(snapped) * length
+                            sy = ay + math.sin(snapped) * length
                 self._draw_current = (sx, sy)
 
         elif self.mode == "select" and self._selected and self._interaction:
@@ -642,6 +676,7 @@ class SketchTool(Tool):
             shape_type=self.shape_type,
             points=points,
             num_sides=self.num_sides,
+            stroke_enabled=self.stroke_enabled,
             stroke_color=self.stroke_color,
             stroke_width=self.stroke_width,
             stroke_type=self.stroke_type,
@@ -660,26 +695,67 @@ class SketchTool(Tool):
         )
 
     def key_press(self, event: QKeyEvent) -> None:
-        ctrl = event.modifiers() & Qt.KeyboardModifier.ControlModifier
+        key = event.key()
+        mods = event.modifiers()
+        ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+        shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
 
-        if ctrl and event.key() == Qt.Key.Key_C:
+        # V = toggle select mode
+        if key == Qt.Key.Key_V and not ctrl and not shift:
+            if self.mode == "select":
+                self.mode = self._pre_select_mode
+            else:
+                self._pre_select_mode = self.mode
+                self.mode = "select"
+            if self._mode_changed_cb is not None:
+                self._mode_changed_cb()
+            return
+
+        if ctrl and key == Qt.Key.Key_C:
             if self.mode == "select" and self._selected:
                 SketchTool._clipboard = self._copy_object(self._selected)
             return
 
-        if ctrl and event.key() == Qt.Key.Key_V:
+        if ctrl and key == Qt.Key.Key_V:
             if self.mode == "select" and SketchTool._clipboard is not None:
                 layer = self._get_active_layer()
                 if layer is not None:
                     pasted = self._copy_object(SketchTool._clipboard)
-                    pasted.points = [(x + 10.0, y + 10.0) for x, y in pasted.points]
+                    pasted.points = [(x + 15.0, y + 15.0) for x, y in pasted.points]
                     cmd = PlaceSketchCommand(layer, pasted)
                     self._command_stack.execute(cmd)
                     self._selected = pasted
                     self._notify_selection()
+                    SketchTool._clipboard = pasted
             return
 
-        if event.key() == Qt.Key.Key_Delete and self._selected:
+        # Arrow nudge (Shift=10×)
+        if self._selected and self.mode == "select" and key in (
+            Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down,
+        ):
+            step = 10.0 if shift else 1.0
+            dx = (-step if key == Qt.Key.Key_Left else
+                  step if key == Qt.Key.Key_Right else 0.0)
+            dy = (-step if key == Qt.Key.Key_Up else
+                  step if key == Qt.Key.Key_Down else 0.0)
+            layer = self._get_active_layer()
+            if layer is not None:
+                cmd = MoveSketchCommand(layer, self._selected, dx, dy)
+                self._command_stack.execute(cmd)
+            return
+
+        # Enter = commit in-progress draw (freehand or shape)
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self._is_drawing:
+            layer = self._get_active_layer()
+            if layer is not None:
+                self._is_drawing = False
+                if self.shape_type == "freehand":
+                    self._finish_freehand(layer)
+                else:
+                    self._finish_shape(layer)
+            return
+
+        if key == Qt.Key.Key_Delete and self._selected:
             layer = self._get_active_layer()
             if layer:
                 cmd = RemoveSketchCommand(layer, self._selected)
@@ -687,9 +763,16 @@ class SketchTool(Tool):
                 self._selected = None
                 self._interaction = None
                 self._notify_selection()
-        elif event.key() == Qt.Key.Key_Escape:
-            self._selected = None
-            self._notify_selection()
+        elif key == Qt.Key.Key_Escape:
+            if self._is_drawing:
+                self._is_drawing = False
+                try:
+                    self._freehand_points.clear()
+                except Exception:
+                    pass
+            else:
+                self._selected = None
+                self._notify_selection()
 
     # --- Overlay rendering ---
 
@@ -707,99 +790,128 @@ class SketchTool(Tool):
         # Draw mode: live preview
         if self.mode == "draw" and self._is_drawing:
             if self.shape_type == "freehand":
-                self._paint_freehand_preview(painter)
+                self._paint_freehand_preview(painter, viewport_rect, layout)
             else:
-                self._paint_shape_preview(painter)
+                self._paint_shape_preview(painter, viewport_rect, layout)
 
         # Select mode: selection handles
         if self.mode == "select" and self._selected:
             self._paint_selection_handles(painter)
 
-    def _paint_shape_preview(self, painter: QPainter) -> None:
-        """Draw semi-transparent preview of the shape being created."""
+    def _build_preview_sketch_obj(self) -> SketchObject | None:
+        """Construct a SketchObject mirroring the current tool state for
+        hover preview (or None if the geometry is degenerate)."""
         x1, y1 = self._draw_start
         x2, y2 = self._draw_current
-
         if math.hypot(x2 - x1, y2 - y1) < 1.0:
-            return
-
-        # Build preview object
+            return None
         st = self.shape_type
         if st == "line":
-            preview = SketchObject(shape_type="line", points=[(x1, y1), (x2, y2)])
+            points = [(x1, y1), (x2, y2)]
+            kwargs = {}
         elif st == "rect":
-            preview = SketchObject(shape_type="rect", points=[(x1, y1), (x2, y2)])
+            points = [(x1, y1), (x2, y2)]
+            kwargs = {}
         elif st == "polygon":
             radius = math.hypot(x2 - x1, y2 - y1)
-            preview = SketchObject(
-                shape_type="polygon", points=[(x1, y1)],
-                radius=radius, num_sides=self.num_sides,
-            )
+            points = [(x1, y1)]
+            kwargs = {"radius": radius, "num_sides": self.num_sides}
         elif st == "ellipse":
             cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
             if self.perfect_circle:
                 r = min(abs(x2 - x1), abs(y2 - y1)) / 2
-                preview = SketchObject(
-                    shape_type="ellipse", points=[(cx, cy)],
-                    rx=r, ry=r,
-                )
+                rx, ry = r, r
             else:
-                preview = SketchObject(
-                    shape_type="ellipse", points=[(cx, cy)],
-                    rx=abs(x2 - x1) / 2, ry=abs(y2 - y1) / 2,
-                )
+                rx, ry = abs(x2 - x1) / 2, abs(y2 - y1) / 2
+            points = [(cx, cy)]
+            kwargs = {"rx": rx, "ry": ry}
         else:
-            return
+            return None
+        return SketchObject(
+            shape_type=st,
+            points=points,
+            stroke_enabled=self.stroke_enabled,
+            stroke_color=self.stroke_color,
+            stroke_width=self.stroke_width,
+            stroke_type=self.stroke_type,
+            dash_length=self.dash_length,
+            gap_length=self.gap_length,
+            stroke_cap=self.stroke_cap,
+            fill_enabled=self.fill_enabled,
+            fill_color=self.fill_color,
+            fill_opacity=self.fill_opacity,
+            fill_type=self.fill_type,
+            fill_texture_id=self.fill_texture_id,
+            fill_texture_zoom=self.fill_texture_zoom,
+            fill_texture_rotation=self.fill_texture_rotation,
+            rotation=self.rotation,
+            draw_over_grid=self.draw_over_grid,
+            **kwargs,
+        )
 
-        preview.rotation = self.rotation
-        path = preview.build_path()
-        if path.isEmpty():
+    def _paint_shape_preview(
+        self, painter: QPainter, viewport_rect: QRectF, layout,
+    ) -> None:
+        """Full WYSIWYG hover preview for click-drag shapes: swap a temp
+        SketchObject into the active SketchLayer and render it at 50 %
+        via _paint_objects.  Honours every tool setting — fill texture,
+        stroke style, stroke cap, rotation, dashes."""
+        preview = self._build_preview_sketch_obj()
+        if preview is None:
             return
-
-        cx, cy = preview.center()
+        layer = self._get_active_layer()
+        if layer is None:
+            return
+        real = layer.objects
+        layer.objects = [preview]
         painter.save()
-        painter.translate(cx, cy)
-        painter.rotate(preview.rotation)
-        painter.translate(-cx, -cy)
+        painter.setOpacity(0.5)
+        try:
+            layer._paint_objects(painter, viewport_rect, layout)
+        finally:
+            layer.objects = real
+            painter.restore()
 
-        # Semi-transparent fill
-        if self.fill_enabled and st != "line":
-            fill_c = QColor(self.fill_color)
-            fill_c.setAlpha(int(self.fill_opacity * 128))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QBrush(fill_c))
-            painter.drawPath(path)
-
-        # Stroke
-        stroke_c = QColor(self.stroke_color)
-        stroke_c.setAlpha(128)
-        pen = QPen(stroke_c, self.stroke_width)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        pen.setStyle(Qt.PenStyle.DashLine)
-        painter.setPen(pen)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawPath(path)
-
-        painter.restore()
-
-    def _paint_freehand_preview(self, painter: QPainter) -> None:
-        """Draw semi-transparent preview of freehand stroke."""
+    def _paint_freehand_preview(
+        self, painter: QPainter, viewport_rect: QRectF, layout,
+    ) -> None:
+        """Full WYSIWYG hover preview for freehand sketches: swap a temp
+        SketchObject into the active SketchLayer and render it at 50 %
+        via _paint_objects.  Honours stroke_type / stroke_cap / etc."""
         if len(self._freehand_points) < 2:
             return
-
-        color = QColor(self.stroke_color)
-        color.setAlpha(128)
-        pen = QPen(color, max(self.stroke_width, 2.0))
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        painter.setPen(pen)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-
-        for i in range(len(self._freehand_points) - 1):
-            x1, y1 = self._freehand_points[i]
-            x2, y2 = self._freehand_points[i + 1]
-            painter.drawLine(QPointF(x1, y1), QPointF(x2, y2))
+        preview = SketchObject(
+            shape_type="freehand",
+            points=list(self._freehand_points),
+            stroke_enabled=self.stroke_enabled,
+            stroke_color=self.stroke_color,
+            stroke_width=self.stroke_width,
+            stroke_type=self.stroke_type,
+            dash_length=self.dash_length,
+            gap_length=self.gap_length,
+            stroke_cap=self.stroke_cap,
+            fill_enabled=self.fill_enabled,
+            fill_color=self.fill_color,
+            fill_opacity=self.fill_opacity,
+            fill_type=self.fill_type,
+            fill_texture_id=self.fill_texture_id,
+            fill_texture_zoom=self.fill_texture_zoom,
+            fill_texture_rotation=self.fill_texture_rotation,
+            rotation=self.rotation,
+            draw_over_grid=self.draw_over_grid,
+        )
+        layer = self._get_active_layer()
+        if layer is None:
+            return
+        real = layer.objects
+        layer.objects = [preview]
+        painter.save()
+        painter.setOpacity(0.5)
+        try:
+            layer._paint_objects(painter, viewport_rect, layout)
+        finally:
+            layer.objects = real
+            painter.restore()
 
     def _paint_selection_handles(self, painter: QPainter) -> None:
         """Draw selection rectangle, corner handles, and rotation handle."""

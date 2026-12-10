@@ -14,6 +14,21 @@ from app.models.asset_object import AssetObject
 
 _MAX_MASK_DIM = 2048
 
+# How many distinct viewport-keyed composites we keep around.  6 covers
+# (main canvas + minimap + tool preview) × 2 filter-over-grid variants.
+# The filter adds a dimension to the cache key: filter=None, filter=True
+# and filter=False each store their OWN composite for the same viewport
+# — previously the 3-slot cap filled up with 2 filter variants of the
+# main canvas alone, leaving no room for the minimap/preview and causing
+# evict-rebuild thrashing during zoom + hover.
+_COMPOSITE_CACHE_SLOTS = 6
+
+# Below this pixel-area a paint() call bypasses the composite cache and
+# uses the direct render path — avoids minimap / tool-preview paints
+# (which run at a totally different viewport size than the main canvas)
+# from invalidating the main cache every frame.
+_SMALL_VIEWPORT_PX = 500_000
+
 
 class _SpatialGrid:
     """Grid-based spatial index for fast asset lookup."""
@@ -67,6 +82,26 @@ class _SpatialGrid:
                     result.add(asset.id)
         return result
 
+    def query_rect_objects(self, rect: QRectF) -> list[AssetObject]:
+        """Return AssetObject instances whose spatial cells intersect ``rect``.
+
+        Faster than ``query_rect`` + membership-filtering a full object
+        list when the caller just wants the visible subset for rendering.
+        """
+        keys = self._cell_keys(rect)
+        seen: set[str] = set()
+        result: list[AssetObject] = []
+        for key in keys:
+            cell = self._cells.get(key)
+            if not cell:
+                continue
+            for asset in cell:
+                if asset.id in seen:
+                    continue
+                seen.add(asset.id)
+                result.append(asset)
+        return result
+
     def rebuild(self, assets: list[AssetObject]) -> None:
         self._cells.clear()
         self._asset_cells.clear()
@@ -104,25 +139,85 @@ class AssetLayer(Layer):
         self._mask_world_scale: float = 1.0  # mask px = world unit * scale
         self._mask_version: int = 0  # incremented on every mask mutation
 
-        # Composite cache (assets-only, without mask applied)
+        # Composite cache — LRU of up to _COMPOSITE_CACHE_SLOTS entries
+        # keyed by (bx, by, w, h, device_scale, filter).  Multiple callers
+        # (main canvas / preview tabs) can keep their own composite alive
+        # so hovering over the layer in erase mode no longer thrashes a
+        # single-slot cache (10+ REBUILDs/sec collapse down to 0 on hover).
+        # The _composite_cache / _composite_cache_key attributes still
+        # point at the MOST RECENTLY USED entry so downstream code
+        # (shadow key, paint_filtered copy) keeps working unchanged.
+        self._composite_cache_slots: "dict[tuple, QImage]" = {}
         self._composite_cache: QImage | None = None
         self._composite_cache_key: tuple | None = None
+
+        # Masked-composite cache (keyed by cache_key + mask_version).  The
+        # erase path previously did ``cached.copy()`` + full DestinationIn
+        # blit on EVERY frame while a mask was present (2.5–3 ms/hover-
+        # frame).  This cache stores the already-masked composite so an
+        # idle hover with an unchanged mask is a single drawImage call.
+        # Entries are evicted alongside their source composite in the
+        # main slot dict.
+        self._masked_composite_slots: "dict[tuple, tuple[QImage, int]]" = {}
 
         # Shadow silhouette cache (avoid rebuilding every frame)
         self._shadow_sil_cache: QImage | None = None
         self._shadow_sil_key: tuple | None = None
+        # Inner-shadow result cache (analogous to the outer shadow sil
+        # cache).  Previously allocated 2 full-screen QImages + 12-pass
+        # blur per frame — now cached by composite identity + shadow
+        # params + mask_version.
+        self._inner_shadow_cache: QImage | None = None
+        self._inner_shadow_key: tuple | None = None
 
         # Persistent QPainter held open during a single erase stroke
         self._stroke_painter: QPainter | None = None
 
+        # Over-grid filter state (transient during a paint_filtered() call).
+        # None = paint all objects (default), True/False = paint only matching.
+        self._filter_over_grid: bool | None = None
+        # Cached count of objects with draw_over_grid=True (O(1) via mutations)
+        self._over_grid_count: int = 0
+
+    @property
+    def has_over_grid_objects(self) -> bool:
+        """True if any asset has draw_over_grid enabled (O(1) cached)."""
+        return self._over_grid_count > 0
+
+    def notify_over_grid_changed(self) -> None:
+        """Call when an object's draw_over_grid flag has been toggled."""
+        self._over_grid_count = sum(1 for o in self.objects if o.draw_over_grid)
+        self._mark_render_dirty()
+
+    def paint_filtered(
+        self, painter: QPainter, viewport_rect: QRectF, layout: Layout,
+        over_grid: bool,
+    ) -> None:
+        """Paint only assets matching the over_grid flag.
+
+        Called by the canvas render pipeline: assets with draw_over_grid=False
+        are painted at the layer's normal Z-position (below the hex grid), and
+        assets with draw_over_grid=True are painted after the hex grid.
+        """
+        self._filter_over_grid = over_grid
+        try:
+            self.paint(painter, viewport_rect, layout)
+        finally:
+            self._filter_over_grid = None
+
     def add_asset(self, asset: AssetObject) -> None:
         self.objects.append(asset)
         self._spatial.insert(asset)
+        if asset.draw_over_grid:
+            self._over_grid_count += 1
         self._mark_render_dirty()
 
     def remove_asset(self, asset: AssetObject) -> None:
         self._spatial.remove(asset)
+        removed_over = any(o.draw_over_grid for o in self.objects if o.id == asset.id)
         self.objects = [o for o in self.objects if o.id != asset.id]
+        if removed_over:
+            self._over_grid_count = max(0, self._over_grid_count - 1)
         self._mark_render_dirty()
 
     def has_asset_at(self, image_path: str, x: float, y: float) -> bool:
@@ -143,9 +238,13 @@ class AssetLayer(Layer):
     def mark_dirty(self) -> None:
         super().mark_dirty()
         self._spatial.rebuild(self.objects)
+        self._composite_cache_slots.clear()
+        self._masked_composite_slots.clear()
         self._composite_cache = None
         self._composite_cache_key = None
         self._shadow_sil_cache = None
+        self._inner_shadow_cache = None
+        self._inner_shadow_key = None
 
     def _mark_render_dirty(self) -> None:
         """Invalidate render caches without rebuilding the spatial index.
@@ -155,9 +254,13 @@ class AssetLayer(Layer):
         rebuild when the index is already up to date.
         """
         super().mark_dirty()
+        self._composite_cache_slots.clear()
+        self._masked_composite_slots.clear()
         self._composite_cache = None
         self._composite_cache_key = None
         self._shadow_sil_cache = None
+        self._inner_shadow_cache = None
+        self._inner_shadow_key = None
 
     def _mark_visual_dirty(self) -> None:
         """Mark render cache dirty without rebuilding the spatial index.
@@ -168,6 +271,23 @@ class AssetLayer(Layer):
         """
         super().mark_dirty()
         self._mask_version += 1
+
+    def unload_render_caches(self) -> None:
+        """Drop all composite / shadow caches.  Called 5 s after hide.
+
+        Preserves the spatial index (it's built from asset positions,
+        not render caches) and the erase mask_image (user data).
+        Everything else is lazy-rebuildable on the next paint.
+        """
+        self._composite_cache_slots.clear()
+        self._masked_composite_slots.clear()
+        self._composite_cache = None
+        self._composite_cache_key = None
+        self._shadow_sil_cache = None
+        self._shadow_sil_key = None
+        self._inner_shadow_cache = None
+        self._inner_shadow_key = None
+        super().unload_render_caches()
 
     # --- Erase mask ---
 
@@ -231,15 +351,17 @@ class AssetLayer(Layer):
 
         Avoids the overhead of creating and destroying a QPainter for every stamp.
         Must be paired with end_erase_stroke() when the mouse button is released.
+
+        NOTE: no composition mode is set here anymore — the mode now depends
+        on hardness (hard = Source, soft = DestinationOut+gradient), decided
+        per-stamp in erase_at().
         """
         if self._stroke_painter is not None:
             self.end_erase_stroke()
         if self.mask_image is None:
             return
         self._stroke_painter = QPainter(self.mask_image)
-        self._stroke_painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-        self._stroke_painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-        self._stroke_painter.setBrush(QColor(0, 0, 0, 0))
+        self._stroke_painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         self._stroke_painter.setPen(Qt.PenStyle.NoPen)
 
     def end_erase_stroke(self) -> None:
@@ -248,8 +370,18 @@ class AssetLayer(Layer):
             self._stroke_painter.end()
             self._stroke_painter = None
 
-    def erase_at(self, wx: float, wy: float, radius_world: float) -> QRect:
-        """Paint a hard-edged transparent circle onto the mask at world position.
+    def erase_at(
+        self, wx: float, wy: float, radius_world: float,
+        hardness: float = 1.0,
+    ) -> QRect:
+        """Paint a transparent circle onto the mask at world position.
+
+        * ``hardness == 1.0`` → hard-edged circle (CompositionMode_Source
+          with fully transparent brush) — original behaviour, cheapest path.
+        * ``hardness < 1.0`` → soft radial-gradient eraser via
+          DestinationOut so the erase fades out toward the brush edge.
+          The inner-core fraction equals ``hardness`` (0.5 = 50 % solid
+          core, outer 50 % feathered; 0 = full gradient from centre out).
 
         Returns the affected pixel rect in mask coordinates (for undo tracking).
         """
@@ -258,17 +390,35 @@ class AssetLayer(Layer):
         mx = (wx - self._mask_world_offset[0]) * self._mask_world_scale
         my = (wy - self._mask_world_offset[1]) * self._mask_world_scale
         r = max(1.0, radius_world * self._mask_world_scale)
+        h = max(0.0, min(1.0, float(hardness)))
+
+        def _stamp(p: QPainter) -> None:
+            if h >= 0.99:
+                p.setCompositionMode(
+                    QPainter.CompositionMode.CompositionMode_Source,
+                )
+                p.setBrush(QColor(0, 0, 0, 0))
+                p.drawEllipse(QPointF(mx, my), r, r)
+            else:
+                from PySide6.QtGui import QRadialGradient as _QRG
+                grad = _QRG(QPointF(mx, my), r)
+                grad.setColorAt(0.0, QColor(255, 255, 255, 255))
+                grad.setColorAt(max(0.0, min(0.99, h)),
+                                QColor(255, 255, 255, 255))
+                grad.setColorAt(1.0, QColor(255, 255, 255, 0))
+                p.setCompositionMode(
+                    QPainter.CompositionMode.CompositionMode_DestinationOut,
+                )
+                p.setBrush(grad)
+                p.drawEllipse(QPointF(mx, my), r, r)
 
         if self._stroke_painter is not None:
-            # Reuse persistent painter (no open/close overhead per stamp)
-            self._stroke_painter.drawEllipse(QPointF(mx, my), r, r)
+            _stamp(self._stroke_painter)
         else:
             p = QPainter(self.mask_image)
-            p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-            p.setBrush(QColor(0, 0, 0, 0))
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             p.setPen(Qt.PenStyle.NoPen)
-            p.drawEllipse(QPointF(mx, my), r, r)
+            _stamp(p)
             p.end()
 
         self._mark_visual_dirty()
@@ -349,6 +499,12 @@ class AssetLayer(Layer):
         mp.drawImage(QPointF(0.0, 0.0), self.mask_image)
         mp.end()
 
+    def _filter_matches(self, asset: AssetObject) -> bool:
+        """Return True if the asset should be painted under the current filter."""
+        if self._filter_over_grid is None:
+            return True
+        return asset.draw_over_grid == self._filter_over_grid
+
     def paint(self, painter: QPainter, viewport_rect: QRectF, layout: Layout) -> None:
         if (self._gfx_effects_enabled and self.shadow_enabled) or self.mask_image is not None:
             # Composite path: needed for shadow and/or erase mask.
@@ -363,42 +519,110 @@ class AssetLayer(Layer):
             bx, by = viewport_rect.x(), viewport_rect.y()
             screen_tl = xform.map(QPointF(bx, by))
 
-            # Use composite cache to avoid full re-render on every erase stamp.
-            # The cache is keyed on viewport + scale; it is invalidated by mark_dirty()
-            # (asset changes) but NOT by _mark_visual_dirty() (mask-only changes).
+            # SMALL-VIEWPORT BYPASS: minimap / tool-preview paints run at a
+            # totally different viewport size than the main canvas.  If we
+            # let them through the shared composite cache they'd evict the
+            # main-canvas entry every frame.  Below a pixel-area threshold
+            # we skip caching entirely and fall through to direct render.
+            display_w_cand = int(viewport_rect.width() * device_scale)
+            display_h_cand = int(viewport_rect.height() * device_scale)
+            if display_w_cand * display_h_cand < _SMALL_VIEWPORT_PX:
+                # Fall-through to direct render.  Uses spatial.query_rect_objects
+                # directly (O(cell_count), not O(total_assets)).
+                for asset in self._spatial.query_rect_objects(viewport_rect):
+                    if not self._filter_matches(asset):
+                        continue
+                    if not viewport_rect.intersects(asset.bounding_rect()):
+                        continue
+                    pm = asset.get_pixmap()
+                    if pm.isNull():
+                        continue
+                    painter.save()
+                    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+                    painter.translate(asset.x, asset.y)
+                    painter.rotate(asset.rotation)
+                    painter.scale(asset.scale, asset.scale)
+                    w = pm.width(); h = pm.height()
+                    painter.drawPixmap(QPointF(-w / 2, -h / 2), pm)
+                    painter.restore()
+                return
+
+            # Multi-entry composite cache: look up by viewport-key, LRU.
+            # Different callers (main canvas, maximised preview, etc.)
+            # keep their own entry so hovering between them does NOT
+            # thrash → paint() REBUILD stops firing every frame.
             cache_key = (
                 round(bx, 1), round(by, 1),
                 round(viewport_rect.width(), 1), round(viewport_rect.height(), 1),
                 round(device_scale, 4),
+                self._filter_over_grid,
             )
-            if self._composite_cache is None or self._composite_cache_key != cache_key:
-                self._composite_cache = self._build_composite(viewport_rect, device_scale)
-                self._composite_cache_key = cache_key
-
-            # Apply erase mask (DestinationIn) to a copy so the cached original is preserved
-            if self.mask_image is not None:
-                composite = self._composite_cache.copy()
-                self._apply_mask_to_composite(composite, viewport_rect, device_scale)
+            cached = self._composite_cache_slots.get(cache_key)
+            if cached is None:
+                cached = self._build_composite(viewport_rect, device_scale)
+                # LRU: evict oldest when at capacity.
+                if len(self._composite_cache_slots) >= _COMPOSITE_CACHE_SLOTS:
+                    oldest = next(iter(self._composite_cache_slots))
+                    del self._composite_cache_slots[oldest]
+                self._composite_cache_slots[cache_key] = cached
             else:
-                composite = self._composite_cache
+                # Bump the entry to most-recently-used so LRU eviction
+                # prefers the stale ones next time.
+                del self._composite_cache_slots[cache_key]
+                self._composite_cache_slots[cache_key] = cached
 
-            # Render shadow + composite in screen space (no world transform interpolation)
+            # Point the legacy single-slot attributes at the hit entry so
+            # downstream consumers (shadow sil_key, paint_filtered) keep
+            # working unchanged.
+            self._composite_cache = cached
+            self._composite_cache_key = cache_key
+
+            # Apply erase mask (DestinationIn) — CACHED by mask_version.
+            # The previous implementation did `cached.copy()` + full
+            # DestinationIn blit on every single frame while the mask was
+            # present (2.5–3 ms/hover-frame on a 1080p viewport).  The
+            # output only depends on (composite_identity, mask_version);
+            # caching it means idle hover with an unchanged mask is a
+            # single drawImage call downstream.
+            if self.mask_image is not None:
+                slot = self._masked_composite_slots.get(cache_key)
+                if slot is not None and slot[1] == self._mask_version:
+                    composite = slot[0]
+                else:
+                    composite = cached.copy()
+                    self._apply_mask_to_composite(composite, viewport_rect, device_scale)
+                    # Cap stored masked composites to the same slot count
+                    # as their source composites — simplest LRU bound.
+                    if len(self._masked_composite_slots) >= _COMPOSITE_CACHE_SLOTS:
+                        oldest = next(iter(self._masked_composite_slots))
+                        del self._masked_composite_slots[oldest]
+                    self._masked_composite_slots[cache_key] = (composite, self._mask_version)
+            else:
+                composite = cached
+
+            # Render shadow + composite in screen space (no world transform interpolation).
+            # AssetLayer builds composite itself (not via _build_shadow_composite),
+            # so display dims = composite natural size (no downscale possible here).
+            display_w = float(composite.width())
+            display_h = float(composite.height())
             painter.save()
             painter.resetTransform()
             gfx = self._gfx_effects_enabled
             if gfx and self.shadow_enabled and self.shadow_type == "outer":
                 self._paint_outer_shadow(painter, composite, screen_tl, device_scale)
-            painter.drawImage(screen_tl, composite)
+            self._blit_composite(painter, screen_tl, composite, display_w, display_h)
             if gfx and self.shadow_enabled and self.shadow_type == "inner":
-                self._paint_inner_shadow(painter, composite, screen_tl, device_scale)
+                self._paint_inner_shadow_cached(painter, composite, screen_tl, device_scale)
             painter.restore()
         else:
             # Direct rendering: painter has the world transform, so QPainter renders the
             # original PNG pixmaps via SmoothPixmapTransform at full quality (no cache
             # upsampling blur).
-            visible_ids = self._spatial.query_rect(viewport_rect)
-            for asset in self.objects:
-                if asset.id not in visible_ids:
+            # Pre-filter via the spatial index — avoids the O(N) scan of
+            # the previous implementation (which iterated every object on
+            # the layer just to skip most of them).
+            for asset in self._spatial.query_rect_objects(viewport_rect):
+                if not self._filter_matches(asset):
                     continue
                 if not viewport_rect.intersects(asset.bounding_rect()):
                     continue
@@ -445,6 +669,8 @@ class AssetLayer(Layer):
         for asset in self.objects:
             if asset.id not in visible_ids:
                 continue
+            if not self._filter_matches(asset):
+                continue
             if not viewport_rect.intersects(asset.bounding_rect()):
                 continue
 
@@ -483,8 +709,13 @@ class AssetLayer(Layer):
         w, h = composite.width(), composite.height()
 
         # Cache the shadow silhouette so it is not rebuilt every frame.
-        # Key on composite cache key + mask version + shadow color.
-        sil_key = (self._composite_cache_key, self._mask_version, self.shadow_color, w, h)
+        # Key on COMPOSITE IDENTITY (cacheKey), not on self._composite_cache_key
+        # — the latter nils on every _mark_render_dirty (asset add/move/remove)
+        # even when the actual composite image is still visually identical.
+        # The composite's QImage.cacheKey() stays constant as long as the
+        # image object itself is unchanged, so the sil cache now survives
+        # any full composite rebuild that produces the same pixels.
+        sil_key = (composite.cacheKey(), self._mask_version, self.shadow_color, w, h)
         if self._shadow_sil_cache is not None and self._shadow_sil_key == sil_key:
             shadow_img = self._shadow_sil_cache
         else:
@@ -530,6 +761,57 @@ class AssetLayer(Layer):
         painter.setOpacity(self.shadow_opacity * 0.5)
         painter.drawImage(dst, shadow_img, src_rect)
         painter.setOpacity(1.0)
+
+    def _paint_inner_shadow_cached(
+        self,
+        painter: QPainter,
+        composite: QImage,
+        screen_tl: QPointF,
+        device_scale: float,
+    ) -> None:
+        """Cache-wrapped inner shadow — avoids the per-frame 2× full-screen
+        QImage alloc + 12-pass blur.  Keyed by composite identity +
+        shadow params + mask_version + scale so param / mask edits
+        invalidate correctly while idle hover reuses the cached result.
+        """
+        key = (
+            composite.cacheKey(),
+            round(float(self.shadow_angle), 2),
+            round(float(self.shadow_distance), 3),
+            round(float(self.shadow_spread), 3),
+            round(float(self.shadow_size), 3),
+            round(float(self.shadow_opacity), 3),
+            self.shadow_color,
+            round(device_scale, 4),
+            self._mask_version,
+        )
+        if (self._inner_shadow_key == key
+                and self._inner_shadow_cache is not None
+                and not self._inner_shadow_cache.isNull()):
+            cached = self._inner_shadow_cache
+            w, h = cached.width(), cached.height()
+            sx, sy = screen_tl.x(), screen_tl.y()
+            painter.drawImage(QRectF(sx, sy, w, h), cached, QRectF(cached.rect()))
+            return
+        # Miss → build and cache the result.
+        w, h = composite.width(), composite.height()
+        if w <= 0 or h <= 0:
+            return
+        result = QImage(w, h, QImage.Format.Format_ARGB32_Premultiplied)
+        if result.isNull():
+            return
+        result.fill(Qt.GlobalColor.transparent)
+        bp = QPainter(result)
+        try:
+            # Paint via the real method into our offscreen buffer, with
+            # screen_tl = origin so the cached image sits at (0,0).
+            self._paint_inner_shadow(bp, composite, QPointF(0.0, 0.0), device_scale)
+        finally:
+            bp.end()
+        self._inner_shadow_cache = result
+        self._inner_shadow_key = key
+        sx, sy = screen_tl.x(), screen_tl.y()
+        painter.drawImage(QRectF(sx, sy, w, h), result, QRectF(result.rect()))
 
     def _paint_inner_shadow(
         self,
@@ -645,4 +927,5 @@ class AssetLayer(Layer):
         for obj_data in data.get("objects", []):
             layer.objects.append(AssetObject.deserialize(obj_data))
         layer._spatial.rebuild(layer.objects)
+        layer._over_grid_count = sum(1 for o in layer.objects if o.draw_over_grid)
         return layer

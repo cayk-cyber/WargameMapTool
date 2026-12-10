@@ -4,17 +4,25 @@ from __future__ import annotations
 
 import json
 import os
+from typing import Callable
 
 from app.hex.hex_grid_config import HexGridConfig
 from app.io.user_data import get_builtin_assets_dir
+
+# Progress callback signature: ``(current, total, message)``.  Called
+# between layers so a ``QProgressDialog`` (or any UI indicator) can
+# refresh and animate while the heavy per-layer work is happening.
+ProgressCallback = Callable[[int, int, str], None]
 from app.layers.asset_layer import AssetLayer
 from app.layers.background_layer import BackgroundImageLayer
+from app.layers.blueprint_layer import BlueprintLayer
 from app.layers.border_layer import BorderLayer
 from app.layers.draw_layer import DrawLayer
 from app.layers.fill_layer import FillLayer
 from app.layers.freeform_path_layer import FreeformPathLayer
 from app.layers.hexside_layer import HexsideLayer
 from app.layers.path_layer import PathLayer
+from app.layers.shape_layer import ShapeLayer
 from app.layers.sketch_layer import SketchLayer
 from app.layers.text_layer import TextLayer
 from app.models.project import Project
@@ -24,6 +32,7 @@ LAYER_TYPES = {
     "fill": FillLayer,
     "asset": AssetLayer,
     "background": BackgroundImageLayer,
+    "blueprint": BlueprintLayer,
     "border": BorderLayer,
     "draw": DrawLayer,
     "text": TextLayer,
@@ -31,6 +40,7 @@ LAYER_TYPES = {
     "path": PathLayer,
     "freeform_path": FreeformPathLayer,
     "sketch": SketchLayer,
+    "shape": ShapeLayer,
 }
 
 # Prefix for built-in asset references (stable across PyInstaller sessions)
@@ -47,7 +57,11 @@ def _is_under(path: str, parent: str) -> bool:
         return False
 
 
-def save_project(project: Project, file_path: str) -> None:
+def save_project(
+    project: Project,
+    file_path: str,
+    progress_cb: ProgressCallback | None = None,
+) -> None:
     project_dir = os.path.dirname(os.path.abspath(file_path))
     builtin_dir = get_builtin_assets_dir()
 
@@ -56,8 +70,15 @@ def save_project(project: Project, file_path: str) -> None:
         if isinstance(layer, BackgroundImageLayer):
             layer.project_dir = project_dir
 
+    layers_list = list(project.layer_stack)
+    total = len(layers_list)
     layer_dicts = []
-    for layer in project.layer_stack:
+    for idx, layer in enumerate(layers_list):
+        if progress_cb:
+            progress_cb(
+                idx, total,
+                f"Saving layer {idx + 1}/{total}: {getattr(layer, 'name', '?')}",
+            )
         d = layer.serialize()
         # Relativize file paths for portability
         if d.get("type") == "asset":
@@ -89,6 +110,8 @@ def save_project(project: Project, file_path: str) -> None:
         "grid": project.grid_config.serialize(),
         "layers": layer_dicts,
     }
+    if project.overview_data:
+        data["overview"] = project.overview_data
 
     # Atomic write: use a temp file then replace to avoid corrupting the
     # project file if the process is interrupted during writing.
@@ -147,7 +170,10 @@ def _resolve_asset_image(img: str, base_dir: str, builtin_dir: str | None) -> st
     return img  # give up, keep original
 
 
-def load_project(file_path: str) -> Project:
+def load_project(
+    file_path: str,
+    progress_cb: ProgressCallback | None = None,
+) -> Project:
     try:
         with open(file_path, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -161,10 +187,17 @@ def load_project(file_path: str) -> Project:
         base_dir = os.path.dirname(os.path.abspath(file_path))
         builtin_dir = get_builtin_assets_dir()
 
-        for layer_data in data.get("layers", []):
-            if not isinstance(layer_data, dict):
-                continue
+        all_layers = [
+            ld for ld in data.get("layers", []) if isinstance(ld, dict)
+        ]
+        total = len(all_layers)
+        for idx, layer_data in enumerate(all_layers):
             layer_type = layer_data.get("type", "")
+            if progress_cb:
+                progress_cb(
+                    idx, total,
+                    f"Loading layer {idx + 1}/{total}: {layer_type}",
+                )
             cls = LAYER_TYPES.get(layer_type)
             if cls is None:
                 continue
@@ -189,6 +222,10 @@ def load_project(file_path: str) -> Project:
 
             layer = cls.deserialize(layer_data)
             project.layer_stack.add_layer(layer)
+
+        overview = data.get("overview")
+        if isinstance(overview, dict):
+            project.overview_data = overview
 
         project.file_path = file_path
         project.dirty = False

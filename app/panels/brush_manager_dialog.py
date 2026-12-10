@@ -300,10 +300,10 @@ class BrushManagerDialog(QDialog):
         self._rebuild_grid()
 
     def _on_import(self):
-        """Import one or more PNG brush files."""
+        """Import one or more brush image files."""
         paths, _ = QFileDialog.getOpenFileNames(
             self, "Import Brushes", "",
-            "Images (*.png *.jpg *.jpeg);;All Files (*)",
+            "Images (*.png *.jpg *.jpeg *.webp);;All Files (*)",
         )
         if not paths:
             return

@@ -89,12 +89,14 @@ class MoveSketchCommand(Command):
         self._obj.points = [
             (p[0] + self._dx, p[1] + self._dy) for p in self._obj.points
         ]
+        self._obj.mark_geometry_dirty()
         self._layer.mark_dirty()
 
     def undo(self) -> None:
         self._obj.points = [
             (p[0] - self._dx, p[1] - self._dy) for p in self._obj.points
         ]
+        self._obj.mark_geometry_dirty()
         self._layer.mark_dirty()
 
     @property
@@ -127,6 +129,7 @@ class ResizeSketchCommand(Command):
         self._obj.radius = self._new_radius
         self._obj.rx = self._new_rx
         self._obj.ry = self._new_ry
+        self._obj.mark_geometry_dirty()
         self._layer.mark_dirty()
 
     def undo(self) -> None:
@@ -134,6 +137,7 @@ class ResizeSketchCommand(Command):
         self._obj.radius = self._old_radius
         self._obj.rx = self._old_rx
         self._obj.ry = self._old_ry
+        self._obj.mark_geometry_dirty()
         self._layer.mark_dirty()
 
     @property

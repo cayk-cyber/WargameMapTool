@@ -308,6 +308,16 @@ class PathOptions:
         tex_cat_row.addWidget(self._pt_tex_category_combo, stretch=1)
         tex_gl.addLayout(tex_cat_row)
 
+        # Scope filter (All / User Only)
+        tex_scope_row = QHBoxLayout()
+        tex_scope_row.addWidget(QLabel("Scope:"))
+        from app.panels.tool_options.helpers import make_texture_scope_combo
+        self._pt_tex_scope_combo = make_texture_scope_combo(
+            None, self._on_tex_filter_changed,
+        )
+        tex_scope_row.addWidget(self._pt_tex_scope_combo, stretch=1)
+        tex_gl.addLayout(tex_scope_row)
+
         # Search
         tex_search_row = QHBoxLayout()
         tex_search_row.addWidget(QLabel("Search:"))
@@ -578,20 +588,47 @@ class PathOptions:
             "1 = single background. 2 = adds a second background path "
             "underneath the first (bg2). 3 = adds a third (bg3) beneath bg2."
         )
-        self._pt_num_bg_combo.setEnabled(tool.bg_enabled)
+        # Dropdown enabled only when "Enable Background Path" is on
+        # (the checkbox is the master gate).  Toggling the checkbox
+        # updates .setEnabled() in _on_bg_toggled.
+        self._pt_num_bg_combo.setEnabled(bool(tool.bg_enabled))
         self._pt_num_bg_combo.currentTextChanged.connect(
             self._on_pt_num_bg_changed,
         )
         num_row.addWidget(self._pt_num_bg_combo, stretch=1)
         bg_gl.addLayout(num_row)
 
+        # --- BG tab-buttons row ---------------------------------------
+        # One checkable button per BG slot.  Exactly one is active at a
+        # time; the active button determines which of the three BG
+        # containers (bg1 / bg2 / bg3) is shown below.  Enabled state
+        # follows the Number-of-Paths dropdown:
+        #   num = 1 → only BG 1 clickable
+        #   num = 2 → BG 1 + BG 2 clickable
+        #   num = 3 → all three clickable
+        bg_tab_row = QHBoxLayout()
+        bg_tab_row.setSpacing(4)
+        self._pt_bg_tab_group = QButtonGroup(widget)
+        self._pt_bg_tab_group.setExclusive(True)
+        self._pt_bg_tab_btns: list[QPushButton] = []
+        for i, lbl in enumerate(("BG 1", "BG 2", "BG 3")):
+            btn = QPushButton(lbl)
+            btn.setCheckable(True)
+            btn.setToolTip(f"Show the Background Path {i + 1} tool options")
+            if i == 0:
+                btn.setChecked(True)  # Default: BG 1 tab active
+            self._pt_bg_tab_group.addButton(btn, i)
+            bg_tab_row.addWidget(btn, stretch=1)
+            self._pt_bg_tab_btns.append(btn)
+        self._pt_bg_tab_group.idToggled.connect(self._on_pt_bg_tab_changed)
+        bg_gl.addLayout(bg_tab_row)
+
         self._pt_bg_container = QWidget()
         bg_c_layout = QVBoxLayout(self._pt_bg_container)
-        bg_c_layout.setContentsMargins(0, 0, 0, 0)
-
-        bg1_hdr = QLabel("<b>Background Path 1</b>")
-        bg1_hdr.setToolTip("Primary background stroke drawn beneath the main path.")
-        bg_c_layout.addWidget(bg1_hdr)
+        # Same margins + spacing as the BG2 / BG3 containers so BG 1 lines
+        # up visually with the other two tabs.
+        bg_c_layout.setContentsMargins(0, 2, 0, 0)
+        bg_c_layout.setSpacing(4)
 
         # BG Paint Mode toggle (Color | Texture)
         is_bg_texture = bool(tool.bg_texture_id)
@@ -672,6 +709,15 @@ class PathOptions:
         self._pt_bg_tex_category_combo.currentTextChanged.connect(self._on_bg_tex_filter_changed)
         bg_tex_cat_row.addWidget(self._pt_bg_tex_category_combo, stretch=1)
         bg_tex_sec_layout.addLayout(bg_tex_cat_row)
+
+        bg_tex_scope_row = QHBoxLayout()
+        bg_tex_scope_row.addWidget(QLabel("Scope:"))
+        from app.panels.tool_options.helpers import make_texture_scope_combo
+        self._pt_bg_tex_scope_combo = make_texture_scope_combo(
+            None, self._on_bg_tex_filter_changed,
+        )
+        bg_tex_scope_row.addWidget(self._pt_bg_tex_scope_combo, stretch=1)
+        bg_tex_sec_layout.addLayout(bg_tex_scope_row)
 
         bg_tex_search_row = QHBoxLayout()
         bg_tex_search_row.addWidget(QLabel("Search:"))
@@ -913,20 +959,17 @@ class PathOptions:
         self._pt_bg_container.setEnabled(tool.bg_enabled)
         bg_gl.addWidget(self._pt_bg_container)
 
-        # --- BG2: second background path (visible when "Number of Paths" = 2
-        # AND the parent "Enable Background Path" checkbox is on).
-        # Compact widget set: Color + Palette, Texture (via picker dialog),
-        # Width, Type, Dash/Gap/Cap, Opacity, Hardness.  Model stores every
-        # setting independently of bg1.
+        # --- BG2 + BG3: full-fledged containers, mutually exclusive with
+        # BG1 via the tab buttons above (one tab = one visible container).
         self._pt_bg2_container = self._build_pt_bg2_widgets(widget, tool)
         bg_gl.addWidget(self._pt_bg2_container)
-        self._pt_bg2_container.setVisible(tool.bg_enabled and tool.bg2_enabled)
 
-        # --- BG3: third background path (visible when "Number of Paths" = 3
-        # AND the parent "Enable Background Path" checkbox is on).
         self._pt_bg3_container = self._build_pt_bg3_widgets(widget, tool)
         bg_gl.addWidget(self._pt_bg3_container)
-        self._pt_bg3_container.setVisible(tool.bg_enabled and tool.bg3_enabled)
+
+        # Default tab = BG 1.  The sync helper enables tab buttons based
+        # on bg*_enabled and hides the two inactive containers.
+        self._pt_sync_bg_tabs()
 
         layout.addWidget(bg_group)
 
@@ -1643,10 +1686,9 @@ class PathOptions:
             self._pt_num_bg_combo.blockSignals(True)
             self._pt_num_bg_combo.setCurrentText("2" if bg2_enabled else "1")
             self._pt_num_bg_combo.blockSignals(False)
-        if hasattr(self, "_pt_bg2_container"):
-            self._pt_bg2_container.setVisible(
-                bool(getattr(obj, "bg_enabled", False)) and bg2_enabled,
-            )
+        # BG container visibility is driven by the BG tab buttons; the
+        # sync helper at the end of this method reads the tool-state and
+        # applies enable-mask + exclusive visibility in one place.
         # Paint-mode + colour/texture sub-group visibility
         bg2_is_tex = bool(getattr(obj, "bg2_texture_id", ""))
         if hasattr(self, "_pt_bg2_paint_mode_group"):
@@ -1706,12 +1748,12 @@ class PathOptions:
                 except Exception:
                     pass
                 spn.blockSignals(False)
-        if hasattr(self, "_pt_bg2_dash_cap_combo"):
-            self._pt_bg2_dash_cap_combo.blockSignals(True)
-            self._pt_bg2_dash_cap_combo.setCurrentText(
-                str(getattr(obj, "bg2_dash_cap", "flat")).capitalize(),
+        if hasattr(self, "_pt_bg2_cap_combo"):
+            self._pt_bg2_cap_combo.blockSignals(True)
+            self._pt_bg2_cap_combo.setCurrentText(
+                _CAP_REVERSE.get(getattr(obj, "bg2_dash_cap", "flat"), "Flat"),
             )
-            self._pt_bg2_dash_cap_combo.blockSignals(False)
+            self._pt_bg2_cap_combo.blockSignals(False)
         # Texture zoom / rotation
         if hasattr(self, "_pt_bg2_tex_zoom_slider"):
             tz = float(getattr(obj, "bg2_texture_zoom", 1.0))
@@ -1757,10 +1799,8 @@ class PathOptions:
             else:
                 self._pt_num_bg_combo.setCurrentText("1")
             self._pt_num_bg_combo.blockSignals(False)
-        if hasattr(self, "_pt_bg3_container"):
-            self._pt_bg3_container.setVisible(
-                bool(getattr(obj, "bg_enabled", False)) and bg3_enabled,
-            )
+        # BG3 container visibility is handled by the BG tab-sync helper
+        # below (_pt_sync_bg_tabs), not directly here.
         # Paint-mode + colour/texture sub-group visibility
         bg3_is_tex = bool(getattr(obj, "bg3_texture_id", ""))
         if hasattr(self, "_pt_bg3_paint_mode_group"):
@@ -1878,6 +1918,15 @@ class PathOptions:
             self._pt_bg3_as_ring_cb.blockSignals(True)
             self._pt_bg3_as_ring_cb.setChecked(bool(getattr(obj, "bg3_as_ring", False)))
             self._pt_bg3_as_ring_cb.blockSignals(False)
+        # Re-apply BG tab enable mask + exclusive visibility.  Also
+        # mirrors obj.bg*_enabled onto the tool so the helper reads the
+        # right truth: without this a freshly-selected path with bg3
+        # off would still leave the BG 3 tab button enabled.
+        if self._path_tool is not None:
+            self._path_tool.bg_enabled = bool(getattr(obj, "bg_enabled", False))
+            self._path_tool.bg2_enabled = bool(getattr(obj, "bg2_enabled", False))
+            self._path_tool.bg3_enabled = bool(getattr(obj, "bg3_enabled", False))
+        self._pt_sync_bg_tabs()
 
     def _apply_to_selected(self, **changes) -> None:
         """Apply property changes to the currently selected PathObject via command."""
@@ -1968,11 +2017,18 @@ class PathOptions:
         self._pt_tex_category_combo.blockSignals(False)
 
     def _filtered_browser_textures(self) -> list[LibraryTexture]:
+        from app.io.texture_library import tex_scope_matches
         game = self._pt_tex_game_combo.currentText()
         category = self._pt_tex_category_combo.currentText()
         search = self._pt_tex_search_edit.text().strip().lower()
+        scope = (
+            self._pt_tex_scope_combo.currentText()
+            if hasattr(self, "_pt_tex_scope_combo") else "All"
+        )
         result = []
         for tex in self._texture_catalog.textures:
+            if not tex_scope_matches(tex, scope):
+                continue
             if game != "All" and tex.game != game:
                 continue
             if category != "All" and tex.category != category:
@@ -2301,9 +2357,6 @@ class PathOptions:
         vl.setContentsMargins(0, 2, 0, 0)
         vl.setSpacing(4)
 
-        hdr = QLabel("<b>Background Path 2</b>")
-        hdr.setToolTip("Second background stroke drawn UNDERNEATH bg1.")
-        vl.addWidget(hdr)
 
         # BG2 Paint Mode toggle (Color | Texture)
         is_bg2_texture = bool(tool.bg2_texture_id)
@@ -2384,6 +2437,15 @@ class PathOptions:
         self._pt_bg2_tex_category_combo.currentTextChanged.connect(self._on_bg2_tex_filter_changed)
         bg2_tex_cat_row.addWidget(self._pt_bg2_tex_category_combo, stretch=1)
         bg2_tex_sec_layout.addLayout(bg2_tex_cat_row)
+
+        bg2_tex_scope_row = QHBoxLayout()
+        bg2_tex_scope_row.addWidget(QLabel("Scope:"))
+        from app.panels.tool_options.helpers import make_texture_scope_combo
+        self._pt_bg2_tex_scope_combo = make_texture_scope_combo(
+            None, self._on_bg2_tex_filter_changed,
+        )
+        bg2_tex_scope_row.addWidget(self._pt_bg2_tex_scope_combo, stretch=1)
+        bg2_tex_sec_layout.addLayout(bg2_tex_scope_row)
 
         bg2_tex_search_row = QHBoxLayout()
         bg2_tex_search_row.addWidget(QLabel("Search:"))
@@ -2635,9 +2697,6 @@ class PathOptions:
         vl.setContentsMargins(0, 2, 0, 0)
         vl.setSpacing(4)
 
-        hdr = QLabel("<b>Background Path 3</b>")
-        hdr.setToolTip("Third background stroke drawn UNDERNEATH bg2.")
-        vl.addWidget(hdr)
 
         # BG3 Paint Mode toggle (Color | Texture)
         is_bg3_texture = bool(tool.bg3_texture_id)
@@ -2718,6 +2777,15 @@ class PathOptions:
         self._pt_bg3_tex_category_combo.currentTextChanged.connect(self._on_bg3_tex_filter_changed)
         bg3_tex_cat_row.addWidget(self._pt_bg3_tex_category_combo, stretch=1)
         bg3_tex_sec_layout.addLayout(bg3_tex_cat_row)
+
+        bg3_tex_scope_row = QHBoxLayout()
+        bg3_tex_scope_row.addWidget(QLabel("Scope:"))
+        from app.panels.tool_options.helpers import make_texture_scope_combo
+        self._pt_bg3_tex_scope_combo = make_texture_scope_combo(
+            None, self._on_bg3_tex_filter_changed,
+        )
+        bg3_tex_scope_row.addWidget(self._pt_bg3_tex_scope_combo, stretch=1)
+        bg3_tex_sec_layout.addLayout(bg3_tex_scope_row)
 
         bg3_tex_search_row = QHBoxLayout()
         bg3_tex_search_row.addWidget(QLabel("Search:"))
@@ -2958,16 +3026,88 @@ class PathOptions:
         return container
 
     def _on_pt_num_bg_changed(self, text: str) -> None:
+        # The dropdown is only enabled when bg_enabled is True, so we
+        # never need to auto-flip bg1 on here.
         bg2_enabled = text in ("2", "3")
         bg3_enabled = (text == "3")
         if self._path_tool:
             self._path_tool.bg2_enabled = bg2_enabled
             self._path_tool.bg3_enabled = bg3_enabled
-        # bg_enabled gate: containers only show when parent bg is on
-        bg_on = bool(self._path_tool.bg_enabled) if self._path_tool else False
-        self._pt_bg2_container.setVisible(bg_on and bg2_enabled)
-        self._pt_bg3_container.setVisible(bg_on and bg3_enabled)
+        self._pt_sync_bg_tabs()
         self._apply_to_selected(bg2_enabled=bg2_enabled, bg3_enabled=bg3_enabled)
+
+    def _pt_sync_bg_tabs(self) -> None:
+        """Update the BG tab-button enable mask + which container is
+        visible, using the current tool state (bg_enabled / bg2_enabled /
+        bg3_enabled) as the source of truth.  If the currently-checked
+        tab points at a now-disabled slot, snap back to the first
+        enabled tab (BG 1 preferred).
+
+        Enabled mask rules — ALL three tabs follow bg_enabled first:
+          bg_enabled off → NONE of the tabs are clickable
+          bg_enabled on  → BG 1 always clickable; BG 2 iff bg2_enabled;
+                           BG 3 iff bg3_enabled.
+        Container setEnabled mirrors the mask so the editable widgets
+        inside each container follow the tab availability.
+        """
+        if not hasattr(self, "_pt_bg_tab_btns") or not self._path_tool:
+            return
+        bg_master = bool(self._path_tool.bg_enabled)
+        bg2_ok = bg_master and bool(self._path_tool.bg2_enabled)
+        bg3_ok = bg_master and bool(self._path_tool.bg3_enabled)
+        # Dropdown follows the master flag.
+        if hasattr(self, "_pt_num_bg_combo"):
+            self._pt_num_bg_combo.setEnabled(bg_master)
+        self._pt_bg_tab_btns[0].setEnabled(bg_master)
+        self._pt_bg_tab_btns[1].setEnabled(bg2_ok)
+        self._pt_bg_tab_btns[2].setEnabled(bg3_ok)
+        # Every container must be setEnabled according to its own master
+        # flag so the widgets inside are editable when the matching tab
+        # is clickable.  (BG2/BG3 containers were previously never
+        # setEnabled after creation, which left them greyed out.)
+        self._pt_bg_container.setEnabled(bg_master)
+        if hasattr(self, "_pt_bg2_container"):
+            self._pt_bg2_container.setEnabled(bg2_ok)
+        if hasattr(self, "_pt_bg3_container"):
+            self._pt_bg3_container.setEnabled(bg3_ok)
+        # Snap active tab to the first enabled slot if the current one
+        # is no longer clickable.
+        active = self._pt_bg_tab_group.checkedId()
+        enabled_mask = (bg_master, bg2_ok, bg3_ok)
+        if active < 0 or not enabled_mask[active]:
+            new_active = -1
+            for i, en in enumerate(enabled_mask):
+                if en:
+                    new_active = i
+                    break
+            self._pt_bg_tab_group.blockSignals(True)
+            if new_active >= 0:
+                self._pt_bg_tab_btns[new_active].setChecked(True)
+            else:
+                # bg_enabled off: no tab checked, no container visible.
+                checked = self._pt_bg_tab_group.checkedButton()
+                if checked is not None:
+                    checked.setAutoExclusive(False)
+                    checked.setChecked(False)
+                    checked.setAutoExclusive(True)
+            self._pt_bg_tab_group.blockSignals(False)
+            active = new_active
+        # Apply exclusive container visibility.
+        self._pt_bg_container.setVisible(active == 0)
+        if hasattr(self, "_pt_bg2_container"):
+            self._pt_bg2_container.setVisible(active == 1)
+        if hasattr(self, "_pt_bg3_container"):
+            self._pt_bg3_container.setVisible(active == 2)
+
+    def _on_pt_bg_tab_changed(self, btn_id: int, checked: bool) -> None:
+        """Called when the user clicks one of the BG tab buttons."""
+        if not checked:
+            return
+        self._pt_bg_container.setVisible(btn_id == 0)
+        if hasattr(self, "_pt_bg2_container"):
+            self._pt_bg2_container.setVisible(btn_id == 1)
+        if hasattr(self, "_pt_bg3_container"):
+            self._pt_bg3_container.setVisible(btn_id == 2)
 
     # ---- BG2 Paint Mode + Color ----
 
@@ -3028,11 +3168,18 @@ class PathOptions:
         self._sync_bg2_texture_sidebar()
 
     def _filtered_bg2_browser_textures(self) -> list[LibraryTexture]:
+        from app.io.texture_library import tex_scope_matches
         game = self._pt_bg2_tex_game_combo.currentText()
         category = self._pt_bg2_tex_category_combo.currentText()
         search = self._pt_bg2_tex_search_edit.text().strip().lower()
+        scope = (
+            self._pt_bg2_tex_scope_combo.currentText()
+            if hasattr(self, "_pt_bg2_tex_scope_combo") else "All"
+        )
         result = []
         for tex in self._texture_catalog.textures:
+            if not tex_scope_matches(tex, scope):
+                continue
             if game != "All" and tex.game != game:
                 continue
             if category != "All" and tex.category != category:
@@ -3283,14 +3430,10 @@ class PathOptions:
             self._pt_bg_width_spin.setValue(fg_width)
             self._pt_bg_width_spin.blockSignals(False)
         self._pt_bg_container.setEnabled(checked)
-        # Number-of-paths dropdown + BG2 + BG3 containers depend on bg_enabled.
+        # Number-of-paths dropdown is gated by bg_enabled — unchecking
+        # the master disables the dropdown; re-checking restores it.
         self._pt_num_bg_combo.setEnabled(checked)
-        self._pt_bg2_container.setVisible(
-            checked and bool(self._path_tool.bg2_enabled)
-        )
-        self._pt_bg3_container.setVisible(
-            checked and bool(self._path_tool.bg3_enabled)
-        )
+        self._pt_sync_bg_tabs()
         self._apply_to_selected(bg_enabled=checked)
 
     def _on_bg_color_pick(self) -> None:
@@ -3357,11 +3500,18 @@ class PathOptions:
         self._sync_bg_texture_sidebar()
 
     def _filtered_bg_browser_textures(self) -> list[LibraryTexture]:
+        from app.io.texture_library import tex_scope_matches
         game = self._pt_bg_tex_game_combo.currentText()
         category = self._pt_bg_tex_category_combo.currentText()
         search = self._pt_bg_tex_search_edit.text().strip().lower()
+        scope = (
+            self._pt_bg_tex_scope_combo.currentText()
+            if hasattr(self, "_pt_bg_tex_scope_combo") else "All"
+        )
         result = []
         for tex in self._texture_catalog.textures:
+            if not tex_scope_matches(tex, scope):
+                continue
             if game != "All" and tex.game != game:
                 continue
             if category != "All" and tex.category != category:
@@ -3690,11 +3840,18 @@ class PathOptions:
         self._sync_bg3_texture_sidebar()
 
     def _filtered_bg3_browser_textures(self) -> list[LibraryTexture]:
+        from app.io.texture_library import tex_scope_matches
         game = self._pt_bg3_tex_game_combo.currentText()
         category = self._pt_bg3_tex_category_combo.currentText()
         search = self._pt_bg3_tex_search_edit.text().strip().lower()
+        scope = (
+            self._pt_bg3_tex_scope_combo.currentText()
+            if hasattr(self, "_pt_bg3_tex_scope_combo") else "All"
+        )
         result = []
         for tex in self._texture_catalog.textures:
+            if not tex_scope_matches(tex, scope):
+                continue
             if game != "All" and tex.game != game:
                 continue
             if category != "All" and tex.category != category:
@@ -4354,7 +4511,7 @@ class PathOptions:
             bevel_shadow_color=_lg("bevel_shadow_color", "#000000"),
             bevel_shadow_opacity=float(_lg("bevel_shadow_opacity", 0.75)),
             structure_enabled=bool(_lg("structure_enabled", False)),
-            structure_texture_id=_lg("structure_texture_id", None),
+            structure_pattern_id=_lg("structure_pattern_id", None),
             structure_scale=float(_lg("structure_scale", 1.0)),
             structure_depth=float(_lg("structure_depth", 50.0)),
             structure_invert=bool(_lg("structure_invert", False)),
@@ -4412,8 +4569,8 @@ class PathOptions:
         if hasattr(self, "_p_struct_cb"):
             _sv(self._p_struct_cb, self._p_struct_cb.setChecked, bool(preset.structure_enabled))
             self._p_struct_container.setEnabled(bool(preset.structure_enabled))
-            if preset.structure_texture_id is not None:
-                idx = self._p_struct_tex_combo.findData(preset.structure_texture_id)
+            if preset.structure_pattern_id is not None:
+                idx = self._p_struct_tex_combo.findData(preset.structure_pattern_id)
                 if idx >= 0:
                     _sv(self._p_struct_tex_combo, self._p_struct_tex_combo.setCurrentIndex, idx)
             _sv(self._p_struct_scale_slider, self._p_struct_scale_slider.setValue, int(round(preset.structure_scale * 100)))
@@ -4517,7 +4674,7 @@ class PathOptions:
                 bevel_shadow_color=preset.bevel_shadow_color,
                 bevel_shadow_opacity=float(preset.bevel_shadow_opacity),
                 structure_enabled=bool(preset.structure_enabled),
-                structure_texture_id=preset.structure_texture_id,
+                structure_pattern_id=preset.structure_pattern_id,
                 structure_scale=float(preset.structure_scale),
                 structure_depth=float(preset.structure_depth),
                 structure_invert=bool(preset.structure_invert),
@@ -4745,9 +4902,6 @@ class PathOptions:
             self._pt_num_bg_cb_combo.blockSignals(True)
             self._pt_num_bg_cb_combo.setCurrentText("2" if bg2_on else "1")
             self._pt_num_bg_cb_combo.blockSignals(False)
-            self._pt_bg2_container.setVisible(
-                getattr(preset, "bg_enabled", False) and bg2_on
-            )
 
         update_color_btn(self._pt_bg2_color_btn,
                          QColor(getattr(preset, "bg2_color", "#000000")))
@@ -4843,9 +4997,6 @@ class PathOptions:
             else:
                 self._pt_num_bg_combo.setCurrentText("1")
             self._pt_num_bg_combo.blockSignals(False)
-            self._pt_bg3_container.setVisible(
-                getattr(preset, "bg_enabled", False) and bg3_on
-            )
 
         update_color_btn(self._pt_bg3_color_btn,
                          QColor(getattr(preset, "bg3_color", "#000000")))
@@ -4928,6 +5079,9 @@ class PathOptions:
         self._pt_bg3_as_ring_cb.blockSignals(True)
         self._pt_bg3_as_ring_cb.setChecked(bool(getattr(preset, "bg3_as_ring", False)))
         self._pt_bg3_as_ring_cb.blockSignals(False)
+
+        # Re-apply BG tab enable mask + exclusive container visibility.
+        self._pt_sync_bg_tabs()
 
         self._pp_update_preview()
 
@@ -5251,16 +5405,17 @@ class PathOptions:
         parent_layout.addWidget(box)
 
     def _refresh_p_struct_tex_combo(self, layer) -> None:
-        from app.io.texture_library import load_catalog
+        """Structure picker — Pattern library (Edit > Edit Patterns…)."""
+        from app.io.pattern_library import load_catalog as _load_patterns
         self._p_struct_tex_combo.blockSignals(True)
         self._p_struct_tex_combo.clear()
         self._p_struct_tex_combo.addItem("(None)", "")
-        catalog = load_catalog()
-        current_id = (layer.structure_texture_id if layer else None) or ""
+        patterns = _load_patterns().patterns
+        current_id = (layer.structure_pattern_id if layer else None) or ""
         sel_idx = 0
-        for i, tex in enumerate(catalog.textures, start=1):
-            self._p_struct_tex_combo.addItem(tex.display_name, tex.id)
-            if tex.id == current_id:
+        for i, pat in enumerate(patterns, start=1):
+            self._p_struct_tex_combo.addItem(pat.display_name, pat.id)
+            if pat.id == current_id:
                 sel_idx = i
         self._p_struct_tex_combo.setCurrentIndex(sel_idx)
         self._p_struct_tex_combo.blockSignals(False)
@@ -5342,7 +5497,7 @@ class PathOptions:
 
     def _on_p_struct_tex_changed(self, idx: int):
         tex_id = self._p_struct_tex_combo.itemData(idx) or ""
-        self._apply_layer_effect(structure_texture_id=tex_id or None)
+        self._apply_layer_effect(structure_pattern_id=tex_id or None)
 
     def _on_p_struct_scale_slider(self, v):
         val = v / 100.0

@@ -105,6 +105,109 @@ class MoveFreeformPointCommand(Command):
         return "Move freeform point"
 
 
+class MoveFreeformPathCommand(Command):
+    """Translate every point of a freeform path by a 2-D delta.  Used by
+    the "drag whole path" interaction in the select mode."""
+
+    def __init__(
+        self,
+        layer: FreeformPathLayer,
+        obj: FreeformPathObject,
+        dx: float,
+        dy: float,
+    ):
+        self._layer = layer
+        self._obj = obj
+        self._dx = float(dx)
+        self._dy = float(dy)
+
+    def execute(self) -> None:
+        self._obj.points = [
+            (x + self._dx, y + self._dy) for (x, y) in self._obj.points
+        ]
+        self._obj.increment_points_version()
+        self._layer.mark_dirty()
+
+    def undo(self) -> None:
+        self._obj.points = [
+            (x - self._dx, y - self._dy) for (x, y) in self._obj.points
+        ]
+        self._obj.increment_points_version()
+        self._layer.mark_dirty()
+
+    @property
+    def description(self) -> str:
+        return "Move freeform path"
+
+
+class ExtendFreeformPathCommand(Command):
+    """Append / prepend new points to an existing path (used by the
+    'Snap to endpoints' feature in draw mode).  The existing path's
+    style is preserved; only its ``points`` list grows.
+    """
+
+    def __init__(
+        self,
+        layer: FreeformPathLayer,
+        obj: FreeformPathObject,
+        new_points: list[tuple[float, float]],
+    ):
+        self._layer = layer
+        self._obj = obj
+        self._old_points = list(obj.points)
+        self._new_points = list(new_points)
+
+    def execute(self) -> None:
+        self._obj.points = list(self._new_points)
+        self._obj.increment_points_version()
+        self._layer.mark_dirty()
+
+    def undo(self) -> None:
+        self._obj.points = list(self._old_points)
+        self._obj.increment_points_version()
+        self._layer.mark_dirty()
+
+    @property
+    def description(self) -> str:
+        return "Extend freeform path"
+
+
+class JoinFreeformPathsCommand(Command):
+    """Merge two existing paths via a bridge of ``new_points``.  The
+    style of ``path_a`` is preserved on the merged result; ``path_b``
+    is removed.  Supports undo (restores both original paths).
+    """
+
+    def __init__(
+        self,
+        layer: FreeformPathLayer,
+        path_a: FreeformPathObject,
+        path_b: FreeformPathObject,
+        merged_points: list[tuple[float, float]],
+    ):
+        self._layer = layer
+        self._path_a = path_a
+        self._path_b = path_b
+        self._old_a_points = list(path_a.points)
+        self._merged_points = list(merged_points)
+
+    def execute(self) -> None:
+        self._path_a.points = list(self._merged_points)
+        self._path_a.increment_points_version()
+        self._layer.remove_path(self._path_b)
+        self._layer.mark_dirty()
+
+    def undo(self) -> None:
+        self._path_a.points = list(self._old_a_points)
+        self._path_a.increment_points_version()
+        self._layer.add_path(self._path_b)
+        self._layer.mark_dirty()
+
+    @property
+    def description(self) -> str:
+        return "Join freeform paths"
+
+
 class EditFreeformPathLayerEffectsCommand(Command):
     """Edit layer-level effects (shadow)."""
 

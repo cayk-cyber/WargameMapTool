@@ -25,6 +25,16 @@ class ToolManager(QObject):
             self.tool_changed.emit(name)
             self.cursor_changed.emit()
 
+    def clear_active_tool(self) -> None:
+        """Deselect the active tool.  Emits tool_changed with an empty
+        string so the Tool Options panel hides its widget — used when
+        the user clicks into empty space in the Layer panel to deselect
+        every layer."""
+        if self._active_tool is not None:
+            self._active_tool = None
+            self.tool_changed.emit("")
+            self.cursor_changed.emit()
+
     def notify_cursor_changed(self) -> None:
         """Emit cursor_changed so the canvas updates its cursor shape."""
         self.cursor_changed.emit()

@@ -5,9 +5,11 @@ from __future__ import annotations
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
+    QComboBox,
     QDockWidget,
     QFrame,
     QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -17,6 +19,7 @@ from app.panels.tool_options.helpers import (
     NoScrollFilter,
 )
 from app.panels.tool_options.background_options import BackgroundOptions
+from app.panels.tool_options.blueprint_options import BlueprintOptions
 from app.panels.tool_options.border_options import BorderOptions
 from app.panels.tool_options.draw_options import DrawOptions
 from app.panels.tool_options.fill_options import FillOptions
@@ -25,15 +28,18 @@ from app.panels.tool_options.hexside_options import HexsideOptions
 from app.panels.tool_options.path_options import PathOptions
 from app.panels.tool_options.freeform_path_options import FreeformPathOptions
 from app.panels.tool_options.asset_options import AssetOptions
+from app.panels.tool_options.shape_options import ShapeOptions
 from app.panels.tool_options.sketch_options import SketchOptions
 from app.tools.asset_tool import AssetTool
 from app.tools.background_tool import BackgroundTool
+from app.tools.blueprint_tool import BlueprintTool
 from app.tools.border_tool import BorderTool
 from app.tools.draw_tool import DrawTool
 from app.tools.fill_tool import FillTool
 from app.tools.freeform_path_tool import FreeformPathTool
 from app.tools.hexside_tool import HexsideTool
 from app.tools.path_tool import PathTool
+from app.tools.shape_tool import ShapeTool
 from app.tools.sketch_tool import SketchTool
 from app.tools.text_tool import TextTool
 from app.tools.tool_manager import ToolManager
@@ -84,7 +90,9 @@ class ToolOptionsPanel(QDockWidget):
         self._path_options = PathOptions(self)
         self._freeform_path_options = FreeformPathOptions(self)
         self._asset_options = AssetOptions(self)
+        self._shape_options = ShapeOptions(self)
         self._sketch_options = SketchOptions(self)
+        self._blueprint_options = BlueprintOptions(self)
 
         tool_manager.tool_changed.connect(self._on_tool_changed)
 
@@ -147,8 +155,13 @@ class ToolOptionsPanel(QDockWidget):
             self._bg_options.sync_from_layer()
         # Sync Draw and Asset tools when the active layer changes
         elif isinstance(tool, DrawTool) and "Draw" in self._cached_widgets:
-            self._draw_options._rebuild_channel_list()
-            self._draw_options.sync_effects_from_layer()
+            # Cross-layer switch: adopt the new layer's active channel and
+            # pull its per-channel brush + effect snapshot into the tool /
+            # UI.  Without this the tool kept the OLD layer's brush state
+            # even though the UI now points at a channel in a different
+            # layer, so painting used the wrong brush size / hardness /
+            # flow.
+            self._draw_options.on_active_draw_layer_changed()
         elif isinstance(tool, AssetTool) and "Asset" in self._cached_widgets:
             self._asset_options._refresh_auto_text_layer_combo()
             self._asset_options.sync_shadow_from_layer()
@@ -158,6 +171,23 @@ class ToolOptionsPanel(QDockWidget):
             self._text_options.sync_shadow_from_layer()
         elif isinstance(tool, BorderTool) and "Border" in self._cached_widgets:
             self._border_options.sync_shadow_from_layer()
+
+        # Defensive sync for the current tool.  Even when the tool is
+        # unchanged (same type, different layer) the cached panel could
+        # have been left showing the wrong Color/Texture preview if e.g.
+        # an object-select on another layer flipped the mode.  Builders
+        # may optionally expose a `refresh_ui_from_tool()` for a deeper
+        # resync (every widget re-read from the tool's current state);
+        # we always run `sync_paint_mode_ui` too as the minimum.
+        builder = self._builder_for_tool(tool)
+        if builder is not None:
+            for hook in ("refresh_ui_from_tool", "sync_paint_mode_ui"):
+                fn = getattr(builder, hook, None)
+                if callable(fn):
+                    try:
+                        fn()
+                    except Exception:
+                        pass
 
     def _refresh_catalogs_if_dirty(self, cache_key: str, builder) -> None:
         """Only call refresh_*_catalog() on a builder if the underlying data changed."""
@@ -202,7 +232,11 @@ class ToolOptionsPanel(QDockWidget):
             if isinstance(tool, BackgroundTool):
                 self._bg_options.sync_from_layer()
             elif isinstance(tool, DrawTool):
-                self._draw_options.sync_effects_from_layer()
+                # Full resync: brush + effects for the current layer's
+                # active channel (handles both re-activation of the Draw
+                # tool and layer switches that happened while another
+                # tool was active).
+                self._draw_options.on_active_draw_layer_changed()
             elif isinstance(tool, TextTool):
                 self._text_options.sync_shadow_from_layer()
             elif isinstance(tool, BorderTool):
@@ -214,6 +248,17 @@ class ToolOptionsPanel(QDockWidget):
             builder = self._builder_for_tool(tool)
             if builder is not None:
                 self._refresh_catalogs_if_dirty(cache_key, builder)
+                # Defensive full-UI consistency pass: force every widget
+                # to agree with the tool's current state.  Builders may
+                # expose `refresh_ui_from_tool()` for a deep resync; we
+                # always run `sync_paint_mode_ui` too as the minimum.
+                for hook in ("refresh_ui_from_tool", "sync_paint_mode_ui"):
+                    fn = getattr(builder, hook, None)
+                    if callable(fn):
+                        try:
+                            fn()
+                        except Exception:
+                            pass
         else:
             if isinstance(tool, BackgroundTool):
                 self._options_widget = self._bg_options.create(tool)
@@ -233,8 +278,12 @@ class ToolOptionsPanel(QDockWidget):
                 self._options_widget = self._path_options.create(tool)
             elif isinstance(tool, FreeformPathTool):
                 self._options_widget = self._freeform_path_options.create(tool)
+            elif isinstance(tool, ShapeTool):
+                self._options_widget = self._shape_options.create(tool)
             elif isinstance(tool, SketchTool):
                 self._options_widget = self._sketch_options.create(tool)
+            elif isinstance(tool, BlueprintTool):
+                self._options_widget = self._blueprint_options.create(tool)
 
             if self._options_widget:
                 self._layout.insertWidget(0, self._options_widget)
@@ -247,13 +296,46 @@ class ToolOptionsPanel(QDockWidget):
                 self._seen_asset_version[cache_key] = asset_ver()
 
     def _guard_scroll_widgets(self, parent: QWidget):
-        """Install no-scroll filter on all spinboxes, sliders, and combos."""
+        """Install no-scroll filter on all spinboxes, sliders, and combos
+        AND cap horizontal size hints so the tool-options widgets ADAPT to
+        the dock's actual width instead of dictating it.
+
+        Previously a QComboBox with a long item (e.g. a palette named
+        "Classic_Terrain_Variants") had a ``sizeHint`` of ~250 px which
+        forced the entire panel to be at least that wide — manifesting as
+        a horizontal scrollbar inside the dock.  By pinning every combo
+        to ``AdjustToMinimumContentsLength`` with ``minimumContentsLength
+        = 4`` the combo's sizeHint shrinks to ~60–80 px and the actual
+        selected text is clipped visually (tooltip still shows the full
+        value).  The user wanted widgets to adapt to the panel, not the
+        other way around.
+        """
         for child in parent.findChildren(QWidget):
             if isinstance(child, SCROLL_GUARD_TYPES):
                 child.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
                 child.installEventFilter(self._no_scroll_filter)
             if isinstance(child, QAbstractSpinBox):
                 child.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+            if isinstance(child, QComboBox):
+                # Qt's QComboBox.minimumSizeHint() grows with the LONGEST
+                # item text — a palette named "Classic_Terrain" makes the
+                # combo demand ~250 px, which propagates up through its
+                # QGroupBox and ultimately forces the whole tool options
+                # panel wider than the dock, spawning a horizontal
+                # scrollbar.  Setting the horizontal size policy to
+                # ``Ignored`` tells the layout to disregard the combo's
+                # own width hints entirely and give it whatever room the
+                # enclosing group has.  The drop-down VIEW keeps a usable
+                # minimum width so items stay readable when opened.
+                child.setSizeAdjustPolicy(
+                    QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+                )
+                child.setMinimumContentsLength(4)
+                child.setSizePolicy(
+                    QSizePolicy.Policy.Ignored,
+                    QSizePolicy.Policy.Fixed,
+                )
+                child.view().setMinimumWidth(240)
 
     def _close_sidebar(self):
         """Hide the sidebar and reset toggle button."""
@@ -265,8 +347,10 @@ class ToolOptionsPanel(QDockWidget):
         self._hexside_options.close_sidebar()
         self._path_options.close_sidebar()
         self._freeform_path_options.close_sidebar()
+        self._shape_options.close_sidebar()
         self._sketch_options.close_sidebar()
         self._text_options.close_sidebar()
+        self._blueprint_options.close_sidebar()
 
     def _builder_for_tool(self, tool):
         """Return the options-builder instance for the given tool, or None."""
@@ -279,7 +363,9 @@ class ToolOptionsPanel(QDockWidget):
         if isinstance(tool, HexsideTool):       return self._hexside_options
         if isinstance(tool, PathTool):          return self._path_options
         if isinstance(tool, FreeformPathTool):  return self._freeform_path_options
+        if isinstance(tool, ShapeTool):         return self._shape_options
         if isinstance(tool, SketchTool):        return self._sketch_options
+        if isinstance(tool, BlueprintTool):     return self._blueprint_options
         return None
 
     def refresh_palette_catalog(self) -> None:
@@ -292,7 +378,72 @@ class ToolOptionsPanel(QDockWidget):
         all_builders = [
             self._fill_options, self._border_options, self._draw_options,
             self._hexside_options, self._path_options, self._freeform_path_options,
+            self._shape_options,
         ]
         for builder in all_builders:
             if hasattr(builder, "refresh_palette_catalog"):
                 builder.refresh_palette_catalog()
+
+    def refresh_texture_catalog(self) -> None:
+        """Refresh texture pickers in all cached tool options panels.
+
+        Called when the TextureManagerDialog reports changes (opened from
+        Edit > Textures) so every panel that shows a texture selector picks
+        up the new catalog regardless of which tool is active.
+        """
+        all_builders = [
+            self._fill_options, self._draw_options, self._hexside_options,
+            self._path_options, self._freeform_path_options, self._shape_options,
+            self._sketch_options,
+        ]
+        for builder in all_builders:
+            if hasattr(builder, "refresh_texture_catalog"):
+                builder.refresh_texture_catalog()
+        # Reset "seen" versions so switching back to any tool forces an update.
+        try:
+            from app.io.texture_library import get_catalog_version as tex_ver
+            cur = tex_ver()
+            for key in list(self._seen_texture_version.keys()):
+                self._seen_texture_version[key] = cur
+        except Exception:
+            pass
+
+    def refresh_pattern_catalog(self) -> None:
+        """Refresh the Structure pattern picker in every tool-options
+        builder that exposes one.  Called by the Pattern Manager dialog
+        after Import / Rename / Delete so the picker updates live.
+
+        Each builder re-populates its ``_refresh_*_struct_tex_combo``
+        (the combo was renamed only in UI terms — the backing field is
+        now ``structure_pattern_id`` and its catalog is the Pattern
+        library).  Signature of the per-builder method varies — we call
+        it with the currently-active layer if the builder exposes a
+        ``_get_active_layer`` / layer-fetch helper, else without args.
+        """
+        all_builders = [
+            self._fill_options, self._draw_options, self._hexside_options,
+            self._path_options, self._freeform_path_options, self._shape_options,
+            self._sketch_options,
+        ]
+        for builder in all_builders:
+            # Per-tool combo refresh methods (names differ by prefix).
+            for attr in (
+                "_refresh_struct_tex_combo",        # draw / hexside
+                "_refresh_g_struct_tex_combo",      # fill grunge
+                "_refresh_p_struct_tex_combo",      # path center
+                "_refresh_fp_struct_tex_combo",     # path freeform
+                "_refresh_sh_struct_tex_combo",     # shape
+                "_refresh_sk_struct_tex_combo",     # sketch
+            ):
+                fn = getattr(builder, attr, None)
+                if fn is None:
+                    continue
+                try:
+                    fn(None)  # None → combo rebuilt without pre-select
+                except TypeError:
+                    try:
+                        fn()
+                    except Exception:
+                        pass
+                except Exception:
+                    pass

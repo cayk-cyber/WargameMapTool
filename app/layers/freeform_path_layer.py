@@ -15,7 +15,7 @@ from PySide6.QtGui import (
     Qt,
 )
 
-from app.io.texture_cache import get_texture_image
+from app.io.texture_cache import get_texture_image, get_texture_pixmap
 
 from app.layers.base_layer import Layer
 from app.models.freeform_path_object import FreeformPathObject
@@ -55,6 +55,28 @@ class FreeformPathLayer(Layer):
         self.shadow_distance: float = 5.0
         self.shadow_spread: float = 0.0
         self.shadow_size: float = 5.0
+        # Bevel / emboss (layer-level)
+        self.bevel_enabled: bool = False
+        self.bevel_type: str = "inner"             # "inner" | "outer"
+        self.bevel_angle: float = 120.0
+        self.bevel_size: float = 3.0
+        self.bevel_depth: float = 0.5
+        self.bevel_highlight_color: str = "#ffffff"
+        self.bevel_highlight_opacity: float = 0.75
+        self.bevel_shadow_color: str = "#000000"
+        self.bevel_shadow_opacity: float = 0.75
+        # Structure (texture bump-map applied inside the Bevel composite)
+        self.structure_enabled: bool = False
+        self.structure_pattern_id: str | None = None
+        self.structure_scale: float = 1.0
+        self.structure_depth: float = 50.0
+        self.structure_invert: bool = False
+
+        # When True, the paths are re-drawn on top of the finished
+        # Shadow / Bevel / Structure composite so the visible stroke stays
+        # untouched by the layer-level effects — same semantics as the
+        # Hexside / Center-Path layer.
+        self.outline_above_effects: bool = False
 
     def add_path(self, obj: FreeformPathObject, bottom: bool = False) -> None:
         if bottom:
@@ -92,23 +114,42 @@ class FreeformPathLayer(Layer):
     # --- Rendering ---
 
     def paint(self, painter: QPainter, viewport_rect: QRectF, layout) -> None:
-        if not (self._gfx_effects_enabled and self.shadow_enabled):
+        gfx = self._gfx_effects_enabled
+        needs_composite = gfx and (
+            self.shadow_enabled or self.bevel_enabled or self.structure_enabled
+        )
+        if not needs_composite:
             self._paint_content(painter, viewport_rect, layout)
             return
-        composite, screen_tl, device_scale = self._build_shadow_composite(
+        composite, screen_tl, device_scale, display_w, display_h = self._build_shadow_composite(
             painter, viewport_rect, layout, self._paint_content
         )
         if composite is None:
             self._paint_content(painter, viewport_rect, layout)
             return
+
+        display = composite
+        if self.structure_enabled and self.structure_pattern_id:
+            display = self._apply_structure_to_composite(
+                composite, zoom_scale=device_scale,
+            )
+
         painter.save()
         painter.resetTransform()
-        if self.shadow_type == "outer":
-            self._paint_outer_shadow(painter, composite, screen_tl, device_scale)
-        painter.drawImage(screen_tl, composite)
-        if self.shadow_type == "inner":
-            self._paint_inner_shadow(painter, composite, screen_tl, device_scale)
+        sx, sy = screen_tl.x(), screen_tl.y()
+        if self.shadow_enabled and self.shadow_type == "outer":
+            self._paint_outer_shadow(painter, composite, screen_tl, device_scale, display_w, display_h)
+        if self.bevel_enabled and self.bevel_type == "outer":
+            self._paint_outer_bevel(painter, composite, sx, sy, device_scale, dst_w=display_w, dst_h=display_h)
+        self._blit_composite(painter, screen_tl, display, display_w, display_h)
+        if self.bevel_enabled and self.bevel_type == "inner":
+            self._paint_inner_bevel(painter, composite, sx, sy, device_scale, dst_w=display_w, dst_h=display_h)
+        if self.shadow_enabled and self.shadow_type == "inner":
+            self._paint_inner_shadow(painter, composite, screen_tl, device_scale, display_w, display_h)
         painter.restore()
+
+        if self.outline_above_effects:
+            self._paint_content(painter, viewport_rect, layout)
 
     def _paint_content(self, painter: QPainter, viewport_rect: QRectF, layout) -> None:
         margin = 50  # Fixed margin in world pixels
@@ -122,16 +163,173 @@ class FreeformPathLayer(Layer):
                 continue
             if len(obj.points) < 2:
                 continue
-            # Viewport culling via bounding box of points
-            bbox = self._bounding_box(obj.points)
+            # Viewport culling via cached bounding box (O(1) — see
+            # FreeformPathObject.bounding_rect + bbox_cache_pattern.md).
+            # Previously allocated a Python list comprehension over
+            # every point per frame per object.
+            bbox = obj.bounding_rect()
             if not expanded.intersects(bbox):
                 continue
             path = self._get_cached_freeform_path(obj)
             if not path.isEmpty():
                 visible.append((obj, path))
 
-        # Two-pass rendering: all background paths first, then all foreground paths.
-        # This prevents one path's background from covering another's foreground.
+        # Four-pass rendering: bg3 (bottom-most) → bg2 → bg (middle) → fg (top).
+        # Separate passes so one path's background never covers another
+        # path's foreground.
+
+        # Pass -1: All THIRD background paths (very bottom)
+        for obj, path in visible:
+            if not getattr(obj, "bg3_enabled", False):
+                continue
+            painter.save()
+            bg3_opacity = float(getattr(obj, "bg3_opacity", 1.0))
+            if bg3_opacity < 1.0:
+                painter.setOpacity(bg3_opacity)
+            # Ring mode gate (identical structure to bg2).
+            bg3_use_ring = (
+                bool(getattr(obj, "bg3_as_ring", False))
+                and getattr(obj, "bg3_line_type", "solid") == "solid"
+                and not getattr(obj, "bg3_texture_id", "")
+                and float(getattr(obj, "bg3_hardness", 1.0)) >= 0.99
+            )
+            if bg3_use_ring:
+                self._draw_bg_ring(
+                    painter, path,
+                    float(getattr(obj, "bg3_width", obj.bg_width)),
+                    float(obj.width),
+                    QColor(getattr(obj, "bg3_color", obj.bg_color)),
+                    getattr(obj, "bg3_dash_cap", "flat"),
+                )
+                painter.restore()
+                continue
+            bg3_lt = getattr(obj, "bg3_line_type", "solid")
+            if bg3_lt == "dashed":
+                bg3_pen = self._make_pen(
+                    getattr(obj, "bg3_color", obj.bg_color),
+                    float(getattr(obj, "bg3_width", obj.bg_width)),
+                    "solid", 0.0, 0.0,
+                    getattr(obj, "bg3_texture_id", ""),
+                    float(getattr(obj, "bg3_texture_zoom", 1.0)),
+                    float(getattr(obj, "bg3_texture_rotation", 0.0)),
+                    getattr(obj, "bg3_dash_cap", "flat"),
+                )
+                self._draw_dashed_along_path(
+                    painter, path, bg3_pen,
+                    float(getattr(obj, "bg3_dash_length", 6.0)),
+                    float(getattr(obj, "bg3_gap_length", 4.0)),
+                )
+            elif bg3_lt == "dotted":
+                bg3_pen = self._make_pen(
+                    getattr(obj, "bg3_color", obj.bg_color),
+                    float(getattr(obj, "bg3_width", obj.bg_width)),
+                    "solid", 0.0, 0.0,
+                    getattr(obj, "bg3_texture_id", ""),
+                    float(getattr(obj, "bg3_texture_zoom", 1.0)),
+                    float(getattr(obj, "bg3_texture_rotation", 0.0)),
+                    getattr(obj, "bg3_dash_cap", "flat"),
+                )
+                self._draw_dotted_along_path(
+                    painter, path, bg3_pen,
+                    float(getattr(obj, "bg3_width", obj.bg_width)),
+                    float(getattr(obj, "bg3_gap_length", 4.0)),
+                )
+            else:
+                bg3_pen = self._make_pen(
+                    getattr(obj, "bg3_color", obj.bg_color),
+                    float(getattr(obj, "bg3_width", obj.bg_width)),
+                    bg3_lt,
+                    float(getattr(obj, "bg3_dash_length", 6.0)),
+                    float(getattr(obj, "bg3_gap_length", 4.0)),
+                    getattr(obj, "bg3_texture_id", ""),
+                    float(getattr(obj, "bg3_texture_zoom", 1.0)),
+                    float(getattr(obj, "bg3_texture_rotation", 0.0)),
+                    getattr(obj, "bg3_dash_cap", "flat"),
+                )
+                self._draw_soft_stroke(
+                    painter, path, bg3_pen,
+                    float(getattr(obj, "bg3_hardness", 1.0)),
+                    cache_obj=obj, cache_slot="bg3",
+                )
+            painter.restore()
+
+        # Pass 0: All SECOND background paths (between bg3 and bg)
+        for obj, path in visible:
+            if not getattr(obj, "bg2_enabled", False):
+                continue
+            painter.save()
+            bg2_opacity = float(getattr(obj, "bg2_opacity", 1.0))
+            if bg2_opacity < 1.0:
+                painter.setOpacity(bg2_opacity)
+            # Ring mode: draw bg2 as a ring (bg2 stroke minus fg stroke) so
+            # a semi-transparent main line doesn't leak the bg2 color.
+            # Only the common case (solid, no texture, hard edge) uses the
+            # ring; others fall back to the normal stroke.
+            bg2_use_ring = (
+                bool(getattr(obj, "bg2_as_ring", False))
+                and getattr(obj, "bg2_line_type", "solid") == "solid"
+                and not getattr(obj, "bg2_texture_id", "")
+                and float(getattr(obj, "bg2_hardness", 1.0)) >= 0.99
+            )
+            if bg2_use_ring:
+                self._draw_bg_ring(
+                    painter, path,
+                    float(getattr(obj, "bg2_width", obj.bg_width)),
+                    float(obj.width),
+                    QColor(getattr(obj, "bg2_color", obj.bg_color)),
+                    getattr(obj, "bg2_dash_cap", "flat"),
+                )
+                painter.restore()
+                continue
+            bg2_lt = getattr(obj, "bg2_line_type", "solid")
+            if bg2_lt == "dashed":
+                bg2_pen = self._make_pen(
+                    getattr(obj, "bg2_color", obj.bg_color),
+                    float(getattr(obj, "bg2_width", obj.bg_width)),
+                    "solid", 0.0, 0.0,
+                    getattr(obj, "bg2_texture_id", ""),
+                    float(getattr(obj, "bg2_texture_zoom", 1.0)),
+                    float(getattr(obj, "bg2_texture_rotation", 0.0)),
+                    getattr(obj, "bg2_dash_cap", "flat"),
+                )
+                self._draw_dashed_along_path(
+                    painter, path, bg2_pen,
+                    float(getattr(obj, "bg2_dash_length", 6.0)),
+                    float(getattr(obj, "bg2_gap_length", 4.0)),
+                )
+            elif bg2_lt == "dotted":
+                bg2_pen = self._make_pen(
+                    getattr(obj, "bg2_color", obj.bg_color),
+                    float(getattr(obj, "bg2_width", obj.bg_width)),
+                    "solid", 0.0, 0.0,
+                    getattr(obj, "bg2_texture_id", ""),
+                    float(getattr(obj, "bg2_texture_zoom", 1.0)),
+                    float(getattr(obj, "bg2_texture_rotation", 0.0)),
+                    getattr(obj, "bg2_dash_cap", "flat"),
+                )
+                self._draw_dotted_along_path(
+                    painter, path, bg2_pen,
+                    float(getattr(obj, "bg2_width", obj.bg_width)),
+                    float(getattr(obj, "bg2_gap_length", 4.0)),
+                )
+            else:
+                bg2_pen = self._make_pen(
+                    getattr(obj, "bg2_color", obj.bg_color),
+                    float(getattr(obj, "bg2_width", obj.bg_width)),
+                    bg2_lt,
+                    float(getattr(obj, "bg2_dash_length", 6.0)),
+                    float(getattr(obj, "bg2_gap_length", 4.0)),
+                    getattr(obj, "bg2_texture_id", ""),
+                    float(getattr(obj, "bg2_texture_zoom", 1.0)),
+                    float(getattr(obj, "bg2_texture_rotation", 0.0)),
+                    getattr(obj, "bg2_dash_cap", "flat"),
+                )
+                self._draw_soft_stroke(
+                    painter, path, bg2_pen,
+                    float(getattr(obj, "bg2_hardness", 1.0)),
+                    cache_obj=obj, cache_slot="bg2",
+                )
+            painter.restore()
 
         # Pass 1: All background paths
         for obj, path in visible:
@@ -140,15 +338,56 @@ class FreeformPathLayer(Layer):
             painter.save()
             if obj.bg_opacity < 1.0:
                 painter.setOpacity(obj.bg_opacity)
-            pen = self._make_pen(
-                obj.bg_color, obj.bg_width, obj.bg_line_type,
-                obj.bg_dash_length, obj.bg_gap_length,
-                obj.bg_texture_id, obj.bg_texture_zoom, obj.bg_texture_rotation,
-                obj.bg_dash_cap,
+            # Ring mode: draw bg as a ring so a semi-transparent main
+            # line doesn't leak the bg color.
+            bg_use_ring = (
+                bool(getattr(obj, "bg_as_ring", False))
+                and obj.bg_line_type == "solid"
+                and not obj.bg_texture_id
+                and float(getattr(obj, "bg_hardness", 1.0)) >= 0.99
             )
-            painter.setPen(pen)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawPath(path)
+            if bg_use_ring:
+                self._draw_bg_ring(
+                    painter, path,
+                    float(obj.bg_width),
+                    float(obj.width),
+                    QColor(obj.bg_color),
+                    obj.bg_dash_cap,
+                )
+                painter.restore()
+                continue
+            if obj.bg_line_type == "dashed":
+                pen = self._make_pen(
+                    obj.bg_color, obj.bg_width, "solid", 0.0, 0.0,
+                    obj.bg_texture_id, obj.bg_texture_zoom,
+                    obj.bg_texture_rotation, obj.bg_dash_cap,
+                )
+                self._draw_dashed_along_path(
+                    painter, path, pen,
+                    float(obj.bg_dash_length), float(obj.bg_gap_length),
+                )
+            elif obj.bg_line_type == "dotted":
+                pen = self._make_pen(
+                    obj.bg_color, obj.bg_width, "solid", 0.0, 0.0,
+                    obj.bg_texture_id, obj.bg_texture_zoom,
+                    obj.bg_texture_rotation, obj.bg_dash_cap,
+                )
+                self._draw_dotted_along_path(
+                    painter, path, pen,
+                    float(obj.bg_width), float(obj.bg_gap_length),
+                )
+            else:
+                pen = self._make_pen(
+                    obj.bg_color, obj.bg_width, obj.bg_line_type,
+                    obj.bg_dash_length, obj.bg_gap_length,
+                    obj.bg_texture_id, obj.bg_texture_zoom,
+                    obj.bg_texture_rotation, obj.bg_dash_cap,
+                )
+                self._draw_soft_stroke(
+                    painter, path, pen,
+                    float(getattr(obj, "bg_hardness", 1.0)),
+                    cache_obj=obj, cache_slot="bg",
+                )
             painter.restore()
 
         # Pass 2: All foreground paths (on top of all backgrounds)
@@ -156,15 +395,38 @@ class FreeformPathLayer(Layer):
             painter.save()
             if obj.opacity < 1.0:
                 painter.setOpacity(obj.opacity)
-            pen = self._make_pen(
-                obj.color, obj.width, obj.line_type,
-                obj.dash_length, obj.gap_length,
-                obj.texture_id, obj.texture_zoom, obj.texture_rotation,
-                obj.dash_cap,
-            )
-            painter.setPen(pen)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawPath(path)
+            if obj.line_type == "dashed":
+                pen = self._make_pen(
+                    obj.color, obj.width, "solid", 0.0, 0.0,
+                    obj.texture_id, obj.texture_zoom, obj.texture_rotation,
+                    obj.dash_cap,
+                )
+                self._draw_dashed_along_path(
+                    painter, path, pen,
+                    float(obj.dash_length), float(obj.gap_length),
+                )
+            elif obj.line_type == "dotted":
+                pen = self._make_pen(
+                    obj.color, obj.width, "solid", 0.0, 0.0,
+                    obj.texture_id, obj.texture_zoom, obj.texture_rotation,
+                    obj.dash_cap,
+                )
+                self._draw_dotted_along_path(
+                    painter, path, pen,
+                    float(obj.width), float(obj.gap_length),
+                )
+            else:
+                pen = self._make_pen(
+                    obj.color, obj.width, obj.line_type,
+                    obj.dash_length, obj.gap_length,
+                    obj.texture_id, obj.texture_zoom, obj.texture_rotation,
+                    obj.dash_cap,
+                )
+                self._draw_soft_stroke(
+                    painter, path, pen,
+                    float(getattr(obj, "hardness", 1.0)),
+                    cache_obj=obj, cache_slot="fg",
+                )
             painter.restore()
 
     @staticmethod
@@ -179,6 +441,38 @@ class FreeformPathLayer(Layer):
         return QRectF(min(xs), min(ys), max(w, 1.0), max(h, 1.0))
 
     @staticmethod
+    def _draw_bg_ring(
+        painter: QPainter, path: QPainterPath,
+        bg_width: float, fg_width: float,
+        color: QColor, cap_style_name: str = "flat",
+    ) -> None:
+        """Render a background stroke as a RING: outer bg stroke minus the
+        inner main-line stroke.  Used when the user enables ``bg_as_ring`` /
+        ``bg2_as_ring`` so a semi-transparent main line never reveals the
+        full-opacity background path underneath.
+        """
+        cap_map = {
+            "flat": Qt.PenCapStyle.FlatCap,
+            "round": Qt.PenCapStyle.RoundCap,
+            "square": Qt.PenCapStyle.SquareCap,
+        }
+        cap = cap_map.get(cap_style_name, Qt.PenCapStyle.FlatCap)
+        outer_stroker = QPainterPathStroker()
+        outer_stroker.setWidth(max(0.01, bg_width))
+        outer_stroker.setCapStyle(cap)
+        outer_stroker.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        outer = outer_stroker.createStroke(path)
+        inner_stroker = QPainterPathStroker()
+        inner_stroker.setWidth(max(0.01, fg_width))
+        inner_stroker.setCapStyle(Qt.PenCapStyle.RoundCap)
+        inner_stroker.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        inner = inner_stroker.createStroke(path)
+        ring = outer.subtracted(inner)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        painter.drawPath(ring)
+
+    @staticmethod
     def _make_pen(
         color: str, width: float, line_type: str,
         dash_length: float, gap_length: float,
@@ -189,9 +483,9 @@ class FreeformPathLayer(Layer):
         """Create a QPen with the specified line type and optional texture."""
         # Build brush: textured or solid color
         if texture_id:
-            img = get_texture_image(texture_id)
-            if img is not None:
-                brush = QBrush(QPixmap.fromImage(img))
+            pm = get_texture_pixmap(texture_id)
+            if pm is not None:
+                brush = QBrush(pm)
                 brush_xf = QTransform()
                 if texture_rotation != 0.0:
                     brush_xf.rotate(texture_rotation)
@@ -306,6 +600,25 @@ class FreeformPathLayer(Layer):
         data["shadow_distance"] = round(self.shadow_distance, 1)
         data["shadow_spread"] = round(self.shadow_spread, 1)
         data["shadow_size"] = round(self.shadow_size, 1)
+        # Bevel/Structure sub-fields always written so disabled settings
+        # survive save/reload (user convenience).
+        data["bevel_enabled"] = self.bevel_enabled
+        data["bevel_type"] = self.bevel_type
+        data["bevel_angle"] = self.bevel_angle
+        data["bevel_size"] = self.bevel_size
+        data["bevel_depth"] = self.bevel_depth
+        data["bevel_highlight_color"] = self.bevel_highlight_color
+        data["bevel_highlight_opacity"] = self.bevel_highlight_opacity
+        data["bevel_shadow_color"] = self.bevel_shadow_color
+        data["bevel_shadow_opacity"] = self.bevel_shadow_opacity
+        data["structure_enabled"] = self.structure_enabled
+        if self.structure_pattern_id:
+            data["structure_pattern_id"] = self.structure_pattern_id
+        data["structure_scale"] = self.structure_scale
+        data["structure_depth"] = self.structure_depth
+        data["structure_invert"] = self.structure_invert
+        if self.outline_above_effects:
+            data["outline_above_effects"] = True
         return data
 
     @classmethod
@@ -320,6 +633,21 @@ class FreeformPathLayer(Layer):
         layer.shadow_distance = data.get("shadow_distance", 5.0)
         layer.shadow_spread = data.get("shadow_spread", 0.0)
         layer.shadow_size = data.get("shadow_size", data.get("shadow_blur_radius", 5.0))
+        layer.bevel_enabled = bool(data.get("bevel_enabled", False))
+        layer.bevel_type = data.get("bevel_type", "inner")
+        layer.bevel_angle = float(data.get("bevel_angle", 120.0))
+        layer.bevel_size = float(data.get("bevel_size", 3.0))
+        layer.bevel_depth = float(data.get("bevel_depth", 0.5))
+        layer.bevel_highlight_color = data.get("bevel_highlight_color", "#ffffff")
+        layer.bevel_highlight_opacity = float(data.get("bevel_highlight_opacity", 0.75))
+        layer.bevel_shadow_color = data.get("bevel_shadow_color", "#000000")
+        layer.bevel_shadow_opacity = float(data.get("bevel_shadow_opacity", 0.75))
+        layer.structure_enabled = bool(data.get("structure_enabled", False))
+        layer.structure_pattern_id = data.get("structure_pattern_id") or data.get("structure_texture_id") or None
+        layer.structure_scale = float(data.get("structure_scale", 1.0))
+        layer.structure_depth = float(data.get("structure_depth", 50.0))
+        layer.structure_invert = bool(data.get("structure_invert", False))
+        layer.outline_above_effects = bool(data.get("outline_above_effects", False))
         for obj_data in data.get("paths", []):
             obj = FreeformPathObject.deserialize(obj_data)
             layer.paths[obj.id] = obj

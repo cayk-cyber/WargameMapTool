@@ -23,22 +23,6 @@ A modular hex map editor for hex-and-counter wargames. Build custom hex maps wit
 - NumPy
 - Windows 10/11
 
-## Installing Python and Related Packages
-
-### Installing Python 3
-
-Download the Python installer for Windows at https://www.python.org/downloads/windows/
-
-OR
-
-`choco install python3` (if you use chocolatey)
-
-### Installing Python Packages
-
-* pip install pyside6
-* pip install numpy
-* pip install pyinstaller
-
 ## Building a Standalone Executable
 
 Run from the project root directory (where `main.py` lives).
@@ -61,21 +45,6 @@ pyinstaller --onefile --windowed --noconfirm --icon=assets/icon.ico \
 
 Output lands in `dist/WargameMapTool/` (onedir) or `dist/WargameMapTool.exe` (onefile).
 
-## Running Locally
-
-In the source directory:
-
-```bash
-$ python3 -m venv venv
-$ source venv/bin/activate
-$ python3 -m pip install numpy
-$ python3 -m pip install pyside6
-$ python3 main.py
-```
-
-The commands to generate the venv and pip install packages are only needed
-once. After that you can simply activate and run.
-
 ## License
 
-This project is covered by the GNU GENERAL PUBLIC LICENSE Version 3. See LICENSE for details.
+This project is covered by the Creative Commons Non-Commercial Share-Alike 4.0 International license. See LICENSE for details.

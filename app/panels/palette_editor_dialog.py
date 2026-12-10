@@ -28,7 +28,12 @@ from app.io.palette_manager import (
     load_palette,
     save_palette,
 )
-from app.panels.tool_options.helpers import PALETTE_GRID_COLS, AddColorDialog
+from app.panels.tool_options.helpers import (
+    PALETTE_GRID_COLS,
+    AddColorDialog,
+    make_palette_swatch,
+    style_palette_swatch,
+)
 
 
 class PaletteEditorDialog(QDialog):
@@ -43,7 +48,9 @@ class PaletteEditorDialog(QDialog):
 
         self._current_palette: ColorPalette | None = None
         self._selected_idx: int = -1
-        self._color_buttons: list[QPushButton] = []
+        # QToolButton swatches (coloured icon + name underneath), shared
+        # look with Tool Options palette pickers.
+        self._color_buttons: list = []
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 10, 10, 10)
@@ -150,29 +157,22 @@ class PaletteEditorDialog(QDialog):
         if not self._current_palette:
             return
         for i, pc in enumerate(self._current_palette.colors):
-            btn = QPushButton()
-            btn.setFixedSize(36, 36)
-            btn.setToolTip(pc.name)
-            self._style_btn(btn, pc.color, selected=False)
-            btn.clicked.connect(lambda checked, idx=i: self._on_color_clicked(idx))
+            btn = make_palette_swatch(pc.name, pc.color)
+            btn.clicked.connect(lambda checked=False, idx=i: self._on_color_clicked(idx))
             row = i // PALETTE_GRID_COLS
             col = i % PALETTE_GRID_COLS
             self._color_grid_layout.addWidget(btn, row, col)
             self._color_buttons.append(btn)
-
-    def _style_btn(self, btn: QPushButton, color_hex: str, selected: bool) -> None:
-        border = "2px solid #00aaff" if selected else "1px solid #555"
-        btn.setStyleSheet(f"background-color: {color_hex}; border: {border};")
 
     def _on_color_clicked(self, idx: int) -> None:
         if not self._current_palette or idx >= len(self._current_palette.colors):
             return
         if 0 <= self._selected_idx < len(self._color_buttons):
             old = self._current_palette.colors[self._selected_idx]
-            self._style_btn(self._color_buttons[self._selected_idx], old.color, selected=False)
+            style_palette_swatch(self._color_buttons[self._selected_idx], old.color, selected=False)
         self._selected_idx = idx
         pc = self._current_palette.colors[idx]
-        self._style_btn(self._color_buttons[idx], pc.color, selected=True)
+        style_palette_swatch(self._color_buttons[idx], pc.color, selected=True)
 
     def _on_new_palette(self) -> None:
         name, ok = QInputDialog.getText(self, "New Palette", "Palette name:")

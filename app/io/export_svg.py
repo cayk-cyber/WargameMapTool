@@ -16,7 +16,9 @@ from app.models.project import Project
 from app.panels.export_dialog import ExportSettings
 
 # Reuse the shared paint helpers from export.py without modifying that file.
-from app.io.export import _get_export_bounds, _make_export_config, _paint_map
+from app.io.export import (
+    _get_export_bounds, _get_extended_bounds, _make_export_config, _paint_map,
+)
 
 
 def export_svg(project: Project, file_path: str, settings: ExportSettings) -> bool:
@@ -30,7 +32,10 @@ def export_svg(project: Project, file_path: str, settings: ExportSettings) -> bo
     Returns True on success, False when the map bounds are empty.
     """
     export_config = _make_export_config(project.grid_config, settings)
-    bounds = _get_export_bounds(export_config)
+    if getattr(settings, "include_image_overhang", False):
+        bounds = _get_extended_bounds(project, export_config)
+    else:
+        bounds = _get_export_bounds(export_config)
     if bounds.isEmpty():
         return False
 

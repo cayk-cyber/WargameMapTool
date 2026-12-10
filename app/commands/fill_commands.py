@@ -6,7 +6,9 @@ from PySide6.QtGui import QColor
 
 from app.commands.command import Command
 from app.hex.hex_math import Hex
-from app.layers.fill_layer import FillLayer, HexEdgeFill, HexStipple, HexTexture
+from app.layers.fill_layer import (
+    FillLayer, GrungeFill, HexEdgeFill, HexStipple, HexTexture,
+)
 
 
 class FillAllCommand(Command):
@@ -52,23 +54,42 @@ class FillAllCommand(Command):
 
 
 class SetHexFillCommand(Command):
-    def __init__(self, layer: FillLayer, hex_coord: Hex, color: QColor):
+    def __init__(
+        self, layer: FillLayer, hex_coord: Hex, color: QColor,
+        opacity: float = 1.0, hardness: float = 1.0,
+        extend_at_edge: bool = False,
+    ):
         self._layer = layer
         self._hex = hex_coord
         self._new_color = QColor(color)
+        self._new_opacity = max(0.0, min(1.0, float(opacity)))
+        self._new_hardness = max(0.0, min(1.0, float(hardness)))
+        self._new_extend = bool(extend_at_edge)
         self._old_color: QColor | None = None
+        self._old_opacity: float = 1.0
+        self._old_hardness: float = 1.0
+        self._old_extend: bool = False
 
     def execute(self) -> None:
         self._old_color = self._layer.get_fill(self._hex)
         if self._old_color is not None:
             self._old_color = QColor(self._old_color)
+        self._old_opacity = self._layer.get_hex_opacity(self._hex)
+        self._old_hardness = self._layer.get_hex_hardness(self._hex)
+        self._old_extend = self._layer.get_hex_extend_at_edge(self._hex)
         self._layer.set_fill(self._hex, self._new_color)
+        self._layer.set_hex_opacity(self._hex, self._new_opacity)
+        self._layer.set_hex_hardness(self._hex, self._new_hardness)
+        self._layer.set_hex_extend_at_edge(self._hex, self._new_extend)
 
     def undo(self) -> None:
         if self._old_color is None:
             self._layer.clear_fill(self._hex)
         else:
             self._layer.set_fill(self._hex, self._old_color)
+            self._layer.set_hex_opacity(self._hex, self._old_opacity)
+            self._layer.set_hex_hardness(self._hex, self._old_hardness)
+            self._layer.set_hex_extend_at_edge(self._hex, self._old_extend)
 
     @property
     def description(self) -> str:
@@ -184,12 +205,22 @@ class ClearCoordColorCommand(Command):
 
 
 class SetHexTextureCommand(Command):
-    def __init__(self, layer: FillLayer, hex_coord: Hex, texture: HexTexture):
+    def __init__(
+        self, layer: FillLayer, hex_coord: Hex, texture: HexTexture,
+        opacity: float = 1.0, hardness: float = 1.0,
+        extend_at_edge: bool = False,
+    ):
         self._layer = layer
         self._hex = hex_coord
         self._new_texture = texture
+        self._new_opacity = max(0.0, min(1.0, float(opacity)))
+        self._new_hardness = max(0.0, min(1.0, float(hardness)))
+        self._new_extend = bool(extend_at_edge)
         self._old_texture: HexTexture | None = None
         self._old_color: QColor | None = None
+        self._old_opacity: float = 1.0
+        self._old_hardness: float = 1.0
+        self._old_extend: bool = False
 
     def execute(self) -> None:
         # Save both old states (texture and color fill)
@@ -197,15 +228,27 @@ class SetHexTextureCommand(Command):
         self._old_color = self._layer.get_fill(self._hex)
         if self._old_color is not None:
             self._old_color = QColor(self._old_color)
+        self._old_opacity = self._layer.get_hex_opacity(self._hex)
+        self._old_hardness = self._layer.get_hex_hardness(self._hex)
+        self._old_extend = self._layer.get_hex_extend_at_edge(self._hex)
         # set_texture clears color fill automatically
         self._layer.set_texture(self._hex, self._new_texture)
+        self._layer.set_hex_opacity(self._hex, self._new_opacity)
+        self._layer.set_hex_hardness(self._hex, self._new_hardness)
+        self._layer.set_hex_extend_at_edge(self._hex, self._new_extend)
 
     def undo(self) -> None:
         self._layer.clear_texture(self._hex)
         if self._old_texture is not None:
             self._layer.set_texture(self._hex, self._old_texture)
+            self._layer.set_hex_opacity(self._hex, self._old_opacity)
+            self._layer.set_hex_hardness(self._hex, self._old_hardness)
+            self._layer.set_hex_extend_at_edge(self._hex, self._old_extend)
         elif self._old_color is not None:
             self._layer.set_fill(self._hex, self._old_color)
+            self._layer.set_hex_opacity(self._hex, self._old_opacity)
+            self._layer.set_hex_hardness(self._hex, self._old_hardness)
+            self._layer.set_hex_extend_at_edge(self._hex, self._old_extend)
 
     @property
     def description(self) -> str:
@@ -308,3 +351,131 @@ class ClearHexStippleCommand(Command):
     @property
     def description(self) -> str:
         return f"Clear stipple ({self._hex.q}, {self._hex.r})"
+
+
+class SetHexGrungeCommand(Command):
+    """Place or replace a grunge fill on a single hex."""
+
+    def __init__(self, layer: FillLayer, hex_coord: Hex, grunge: GrungeFill):
+        self._layer = layer
+        self._hex = hex_coord
+        self._new_grunge = grunge
+        self._old_grunge: GrungeFill | None = None
+
+    def execute(self) -> None:
+        self._old_grunge = self._layer.get_grunge(self._hex)
+        self._layer.set_grunge(self._hex, self._new_grunge)
+
+    def undo(self) -> None:
+        if self._old_grunge is None:
+            self._layer.clear_grunge(self._hex)
+        else:
+            self._layer.set_grunge(self._hex, self._old_grunge)
+
+    @property
+    def description(self) -> str:
+        return f"Set grunge ({self._hex.q}, {self._hex.r})"
+
+
+class ClearHexGrungeCommand(Command):
+    """Remove the grunge fill from a single hex."""
+
+    def __init__(self, layer: FillLayer, hex_coord: Hex):
+        self._layer = layer
+        self._hex = hex_coord
+        self._old_grunge: GrungeFill | None = None
+
+    def execute(self) -> None:
+        self._old_grunge = self._layer.clear_grunge(self._hex)
+
+    def undo(self) -> None:
+        if self._old_grunge is not None:
+            self._layer.set_grunge(self._hex, self._old_grunge)
+
+    @property
+    def description(self) -> str:
+        return f"Clear grunge ({self._hex.q}, {self._hex.r})"
+
+
+class SetHexHiddenCommand(Command):
+    """Mark a hex as hidden (dot/coord/hexsides suppressed)."""
+
+    def __init__(self, layer: FillLayer, hex_coord: Hex):
+        self._layer = layer
+        self._hex = hex_coord
+        self._was_hidden = False
+
+    def execute(self) -> None:
+        self._was_hidden = self._layer.is_hex_hidden(self._hex)
+        self._layer.set_hex_hidden(self._hex)
+
+    def undo(self) -> None:
+        if not self._was_hidden:
+            self._layer.clear_hex_hidden(self._hex)
+
+    @property
+    def description(self) -> str:
+        return f"Hide hex ({self._hex.q}, {self._hex.r})"
+
+
+class ClearHexHiddenCommand(Command):
+    """Un-hide a previously hidden hex."""
+
+    def __init__(self, layer: FillLayer, hex_coord: Hex):
+        self._layer = layer
+        self._hex = hex_coord
+        self._was_hidden = False
+
+    def execute(self) -> None:
+        self._was_hidden = self._layer.is_hex_hidden(self._hex)
+        self._layer.clear_hex_hidden(self._hex)
+
+    def undo(self) -> None:
+        if self._was_hidden:
+            self._layer.set_hex_hidden(self._hex)
+
+    @property
+    def description(self) -> str:
+        return f"Unhide hex ({self._hex.q}, {self._hex.r})"
+
+
+class SetHexCoordHiddenCommand(Command):
+    """Mark a hex so only its coordinate label is suppressed."""
+
+    def __init__(self, layer: FillLayer, hex_coord: Hex):
+        self._layer = layer
+        self._hex = hex_coord
+        self._was_hidden = False
+
+    def execute(self) -> None:
+        self._was_hidden = self._layer.is_hex_coord_hidden(self._hex)
+        self._layer.set_hex_coord_hidden(self._hex)
+
+    def undo(self) -> None:
+        if not self._was_hidden:
+            self._layer.clear_hex_coord_hidden(self._hex)
+
+    @property
+    def description(self) -> str:
+        return f"Hide coordinate ({self._hex.q}, {self._hex.r})"
+
+
+class ClearHexCoordHiddenCommand(Command):
+    """Un-hide a previously hidden coordinate label."""
+
+    def __init__(self, layer: FillLayer, hex_coord: Hex):
+        self._layer = layer
+        self._hex = hex_coord
+        self._was_hidden = False
+
+    def execute(self) -> None:
+        self._was_hidden = self._layer.is_hex_coord_hidden(self._hex)
+        self._layer.clear_hex_coord_hidden(self._hex)
+
+    def undo(self) -> None:
+        if self._was_hidden:
+            self._layer.set_hex_coord_hidden(self._hex)
+
+    @property
+    def description(self) -> str:
+        return f"Unhide coordinate ({self._hex.q}, {self._hex.r})"

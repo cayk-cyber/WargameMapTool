@@ -17,7 +17,7 @@ from app.panels.tool_options.helpers import update_color_btn
 class GlobalLightingDialog(QDialog):
     """Live-preview dialog to set a color tint and grain overlay over the hex map area."""
 
-    def __init__(self, project, canvas, parent=None):
+    def __init__(self, project, canvas, parent=None, command_stack=None):
         super().__init__(parent, Qt.WindowType.Window)
         self.setWindowTitle("Global Lighting")
         self.setModal(False)
@@ -25,6 +25,7 @@ class GlobalLightingDialog(QDialog):
 
         self._project = project
         self._canvas = canvas
+        self._command_stack = command_stack
 
         cfg = project.grid_config
 
@@ -73,16 +74,13 @@ class GlobalLightingDialog(QDialog):
         root.addWidget(grp)
 
         # --- Grain group ---
+        # Grain shares the master "Enable Global Lighting" checkbox above,
+        # so there is no separate Enable checkbox here any more.  Grain can
+        # still be fully silenced per-effect by dragging Intensity to 0.
         grain_grp = QGroupBox("Grain")
         gg = QVBoxLayout(grain_grp)
         gg.setContentsMargins(8, 6, 8, 6)
         gg.setSpacing(6)
-
-        # Enable checkbox
-        self._grain_enable_cb = QCheckBox("Enable Grain")
-        self._grain_enable_cb.setChecked(cfg.grain_enabled)
-        self._grain_enable_cb.toggled.connect(self._on_grain_enabled)
-        gg.addWidget(self._grain_enable_cb)
 
         # Intensity slider (0-100)
         intensity_row = QHBoxLayout()
@@ -132,6 +130,22 @@ class GlobalLightingDialog(QDialog):
 
         root.addWidget(grain_grp)
 
+        # --- Bake to Layer ---
+        # Renders the current live tint + grain into a new Image layer on
+        # top of the stack and disables the live-render path, saving the
+        # per-frame tint/grain compositing cost.  Undoable.
+        bake_row = QHBoxLayout()
+        self._bake_btn = QPushButton("Bake to Layer")
+        self._bake_btn.setToolTip(
+            "Render the current Global Lighting (tint + grain) into a new\n"
+            "Image layer placed on top of the stack, and disable the live\n"
+            "effect to save per-frame rendering cost. Undoable (Ctrl+Z)."
+        )
+        self._bake_btn.clicked.connect(self._on_bake)
+        bake_row.addWidget(self._bake_btn)
+        bake_row.addStretch()
+        root.addLayout(bake_row)
+
         # Close button
         close_btn = QPushButton("Close")
         close_btn.clicked.connect(self.close)
@@ -142,7 +156,15 @@ class GlobalLightingDialog(QDialog):
     # ------------------------------------------------------------------
 
     def _on_enabled(self, checked: bool) -> None:
-        self._project.grid_config.global_lighting_enabled = checked
+        """Master toggle: drives both the colour tint AND the grain overlay.
+
+        The two effects used to have separate Enable checkboxes; they were
+        merged at the user's request because you almost always want both
+        together (and leave the sliders / colour to control the mix).
+        """
+        cfg = self._project.grid_config
+        cfg.global_lighting_enabled = checked
+        cfg.grain_enabled = checked
         self._project.dirty = True
         self._canvas.update()
 
@@ -165,11 +187,6 @@ class GlobalLightingDialog(QDialog):
     # ------------------------------------------------------------------
     # Grain slots
     # ------------------------------------------------------------------
-
-    def _on_grain_enabled(self, checked: bool) -> None:
-        self._project.grid_config.grain_enabled = checked
-        self._project.dirty = True
-        self._canvas.update()
 
     def _on_grain_intensity(self, v: int) -> None:
         self._grain_intensity_lbl.setText(f"{v}%")
@@ -197,3 +214,40 @@ class GlobalLightingDialog(QDialog):
     def _on_grain_randomize(self) -> None:
         new_seed = _random.randint(0, 999999)
         self._grain_seed_spin.setValue(new_seed)
+
+    # ------------------------------------------------------------------
+    # Bake
+    # ------------------------------------------------------------------
+
+    def _on_bake(self) -> None:
+        """Bake the live tint + grain into a new top Image layer."""
+        cfg = self._project.grid_config
+        nothing_to_bake = (
+            (not cfg.global_lighting_enabled or cfg.global_lighting_opacity <= 0)
+            and (not cfg.grain_enabled or cfg.grain_intensity <= 0)
+        )
+        if nothing_to_bake:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.information(
+                self, "Bake Global Lighting",
+                "Nothing to bake — tint and grain are both disabled or at 0%.",
+            )
+            return
+        if self._command_stack is None:
+            return
+        # Save-first guard: baked image is auto-saved next to the .hexmap
+        main_win = self.window()
+        if hasattr(main_win, "ensure_project_saved_for_image_op"):
+            if not main_win.ensure_project_saved_for_image_op("Bake Global Lighting"):
+                return
+        from app.commands.bake_lighting_commands import BakeGlobalLightingCommand
+        cmd = BakeGlobalLightingCommand(
+            self._project, self._project.layer_stack, "Global Lighting",
+        )
+        self._command_stack.execute(cmd)
+        # Sync the master enable checkbox (command flipped lighting + grain
+        # both off).  There is no separate grain-enable checkbox any more.
+        self._enable_cb.blockSignals(True)
+        self._enable_cb.setChecked(cfg.global_lighting_enabled)
+        self._enable_cb.blockSignals(False)
+        self._canvas.update()

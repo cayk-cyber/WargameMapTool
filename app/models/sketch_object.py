@@ -35,6 +35,7 @@ class SketchObject:
     closed: bool = False
 
     # Visual
+    stroke_enabled: bool = True
     stroke_color: str = "#000000"
     stroke_width: float = 2.0
     stroke_type: str = "solid"   # "solid" | "dashed" | "dotted"
@@ -43,7 +44,7 @@ class SketchObject:
     stroke_cap: str = "round"    # "round" | "flat" | "square"
     fill_enabled: bool = False
     fill_color: str = "#ffff00"
-    fill_opacity: float = 0.3
+    fill_opacity: float = 1.0
     fill_type: str = "color"       # "color" | "texture"
     fill_texture_id: str = ""
     fill_texture_zoom: float = 1.0
@@ -68,9 +69,42 @@ class SketchObject:
     # Cached QPainterPath — invalidated when geometry fields change.
     _path_cache: QPainterPath | None = field(default=None, repr=False, compare=False)
     _path_cache_key: tuple | None = field(default=None, repr=False, compare=False)
+    # id()-based fast-path — if the points LIST object hasn't been
+    # re-assigned (same id), AND the length + scalar params match, we
+    # can skip the expensive full-tuple comparison.  Points are almost
+    # always assigned as a whole new list (``obj.points = [...]``)
+    # rather than mutated in place, so id() + len() reliably detects
+    # changes for ~99 % of call patterns.
+    _path_cache_points_id: int = field(default=0, repr=False, compare=False)
+    _path_cache_points_len: int = field(default=-1, repr=False, compare=False)
+
+    def mark_geometry_dirty(self) -> None:
+        """Invalidate the cached QPainterPath.  Call AFTER any mutation
+        of ``points`` or a scalar geometry field (radius, rx, ry,
+        closed, num_sides, shape_type) so the next paint rebuilds the
+        path.  Required by commands that mutate points in-place or
+        bypass the id() fast-path (Move / Nudge / Edit-Vertex).
+        """
+        self._path_cache = None
+        self._path_cache_key = None
+        self._path_cache_points_id = 0
+        self._path_cache_points_len = -1
+
+    def _scalar_geometry_key(self) -> tuple:
+        """Key over everything EXCEPT the points list (which is checked
+        via id+len fast path)."""
+        return (
+            self.shape_type,
+            self.radius,
+            self.num_sides,
+            self.rx,
+            self.ry,
+            self.closed,
+        )
 
     def _geometry_key(self) -> tuple:
-        """Key encoding all fields that affect build_path() output."""
+        """Full geometry key with points tuple — slow but authoritative.
+        Only called on cache MISS for the fast path check."""
         return (
             self.shape_type,
             tuple(self.points),
@@ -115,9 +149,29 @@ class SketchObject:
         """Construct QPainterPath in world space (un-rotated, centered at shape center).
 
         Results are cached and only recomputed when geometry fields change.
+        Fast-path uses id(points) + len(points) + scalar fields so the
+        common case (no edit) avoids the O(N) tuple comparison that
+        built up on every cull/paint cycle with 1000-point freehand
+        sketches.
         """
+        # Fast-path: unchanged points-list identity + length + scalar fields.
+        pid = id(self.points)
+        plen = len(self.points)
+        if (self._path_cache is not None
+                and self._path_cache_points_id == pid
+                and self._path_cache_points_len == plen
+                and self._path_cache_key is not None
+                # Compact scalar check — skips the heavy tuple(points)
+                # construction entirely when scalars are unchanged.
+                and self._path_cache_key[-6:] == self._scalar_geometry_key()):
+            return self._path_cache
+        # Slow-path: full key including points tuple.
         key = self._geometry_key()
         if self._path_cache is not None and self._path_cache_key == key:
+            # Points list was reassigned to an equivalent copy — refresh id
+            # so subsequent fast-path hits work.
+            self._path_cache_points_id = pid
+            self._path_cache_points_len = plen
             return self._path_cache
 
         path = QPainterPath()
@@ -168,6 +222,10 @@ class SketchObject:
 
         self._path_cache = path
         self._path_cache_key = key
+        # Snapshot id+len so the fast-path hit can short-circuit on
+        # subsequent calls where the points list hasn't been touched.
+        self._path_cache_points_id = id(self.points)
+        self._path_cache_points_len = len(self.points)
         return path
 
     def contains_point(self, world_x: float, world_y: float,
@@ -220,6 +278,8 @@ class SketchObject:
             data["closed"] = True
 
         # Visual
+        if not self.stroke_enabled:
+            data["stroke_enabled"] = False
         data["stroke_color"] = self.stroke_color
         data["stroke_width"] = round(self.stroke_width, 2)
         if self.stroke_type != "solid":
@@ -261,6 +321,7 @@ class SketchObject:
             rx=data.get("rx", 40.0),
             ry=data.get("ry", 30.0),
             closed=data.get("closed", False),
+            stroke_enabled=data.get("stroke_enabled", True),
             stroke_color=data.get("stroke_color", "#000000"),
             stroke_width=data.get("stroke_width", 2.0),
             stroke_type=data.get("stroke_type", "solid"),
@@ -269,7 +330,7 @@ class SketchObject:
             stroke_cap=data.get("stroke_cap", "round"),
             fill_enabled=data.get("fill_enabled", False),
             fill_color=data.get("fill_color", "#ffff00"),
-            fill_opacity=data.get("fill_opacity", 0.3),
+            fill_opacity=data.get("fill_opacity", 1.0),
             fill_type=data.get("fill_type", "color"),
             fill_texture_id=data.get("fill_texture_id", ""),
             fill_texture_zoom=data.get("fill_texture_zoom", 1.0),

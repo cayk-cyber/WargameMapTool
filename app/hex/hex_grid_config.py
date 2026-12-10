@@ -40,16 +40,36 @@ class HexGridConfig:
     center_dot_size: float = 3.0     # Dot radius in cosmetic pixels
     center_dot_color: QColor = field(default_factory=lambda: QColor(0, 0, 0))
     coord_position: str = "top"      # "top" or "bottom"
-    coord_format: str = "numeric_dot"  # "numeric", "numeric_dot", "letter", "plain"
+    coord_format: str = "numeric_dot"  # "numeric", "numeric_dot", "letter", "letter_rep", "plain"
     show_border: bool = False
     border_color: QColor = field(default_factory=lambda: QColor(0, 0, 0))
     coord_offset_y: float = 0.0      # Y-offset for coord labels (fraction of hex_size, + = down)
+    coord_offset_x: float = 0.0      # X-offset for coord labels (fraction of hex_size, + = right)
+    coord_rotation: int = 0          # Label rotation in degrees: 0, 90, -90 (left/right), or 180
     coord_font_scale: int = 18       # Font size as percentage of hex_size (5-50)
     coord_start_one: bool = False    # Start coordinates at 1 instead of 0
+    # Coordinate text stroke (outline around glyphs).  Disabled by default;
+    # when enabled the labels are rendered as filled glyphs with a stroke
+    # around them so they stay readable against any background colour.
+    coord_stroke_enabled: bool = False
+    coord_stroke_color: QColor = field(default_factory=lambda: QColor(255, 255, 255))
+    coord_stroke_width: float = 2.0  # Stroke width in cosmetic pixels
     border_margin: float = 2.0       # Distance from hexes to border in mm
     border_fill: bool = False         # Fill area between border and hexes
     border_fill_color: QColor = field(default_factory=lambda: QColor(255, 255, 255))
+    # Border fill paint mode: "color" uses border_fill_color, "texture" tiles the
+    # texture referenced by border_fill_texture_id.
+    border_fill_mode: str = "color"
+    border_fill_texture_id: str = ""
+    border_fill_texture_zoom: float = 1.0
     half_hexes: bool = False          # Clip edge hexes for tileable maps
+    # Staggered edge: every other column (flat) or row (pointy) gets ONE
+    # extra hex, following the orientation + first_row_offset rule:
+    #   flat + odd   -> extra hex in cols 0, 2, 4, ... (1-based: 1, 3, 5, ...)
+    #   flat + even  -> extra hex in cols 1, 3, 5, ... (1-based: 2, 4, 6, ...)
+    #   pointy + odd -> extra hex in rows 0, 2, 4, ... (1-based: 1, 3, 5, ...)
+    #   pointy + even-> extra hex in rows 1, 3, 5, ... (1-based: 2, 4, 6, ...)
+    staggered_edge: bool = False
     grid_style: str = "lines"        # "lines" (full hex outlines) or "crossings" (vertex marks only)
     center_dot_outline: bool = False
     center_dot_outline_width: float = 1.0
@@ -104,7 +124,19 @@ class HexGridConfig:
 
     def _bounds_key(self) -> tuple:
         """Cache key for bounds — changes when grid dimensions change."""
-        return (self.hex_size, self.width, self.height, self.orientation, self.first_row_offset)
+        return (self.hex_size, self.width, self.height, self.orientation,
+                self.first_row_offset, self.staggered_edge)
+
+    def _is_staggered_extra_index(self, idx: int) -> bool:
+        """Return True when the given 0-based column (flat) or row (pointy)
+        index is one of the 'long' ones that receives the extra hex.
+
+        Offset Up (= "odd") -> idx 0, 2, 4, ... (1-based: 1, 3, 5, ...)
+        Offset Down (= "even") -> idx 1, 3, 5, ... (1-based: 2, 4, 6, ...)
+        """
+        if self.first_row_offset == "odd":
+            return idx % 2 == 0
+        return idx % 2 == 1
 
     @staticmethod
     def mm_to_pixel_size(mm: float) -> float:
@@ -134,7 +166,20 @@ class HexGridConfig:
     def is_valid_hex(self, h: Hex) -> bool:
         """Check if a hex coordinate is within the grid bounds."""
         col, row = axial_to_offset(h, self.first_row_offset, self.orientation)
-        return 0 <= col < self.width and 0 <= row < self.height
+        if 0 <= col < self.width and 0 <= row < self.height:
+            return True
+        # Staggered-edge extras: one hex past the normal rectangle on
+        # alternating columns (flat) or rows (pointy).
+        if self.staggered_edge:
+            if self.orientation == "flat":
+                if (0 <= col < self.width and row == self.height
+                        and self._is_staggered_extra_index(col)):
+                    return True
+            else:  # pointy
+                if (0 <= row < self.height and col == self.width
+                        and self._is_staggered_extra_index(row)):
+                    return True
+        return False
 
     def is_within_placement_area(
         self, world_pos: QPointF, hex_coord: Hex, allow_border_zone: bool = False,
@@ -155,6 +200,23 @@ class HexGridConfig:
         for row in range(self.height):
             for col in range(self.width):
                 hexes.append(offset_to_axial(col, row, self.first_row_offset, self.orientation))
+        # Staggered-edge extras: append one hex past the normal rectangle
+        # on alternating columns (flat) / rows (pointy).
+        if self.staggered_edge:
+            if self.orientation == "flat":
+                extra_row = self.height
+                for col in range(self.width):
+                    if self._is_staggered_extra_index(col):
+                        hexes.append(offset_to_axial(
+                            col, extra_row, self.first_row_offset, self.orientation,
+                        ))
+            else:  # pointy
+                extra_col = self.width
+                for row in range(self.height):
+                    if self._is_staggered_extra_index(row):
+                        hexes.append(offset_to_axial(
+                            extra_col, row, self.first_row_offset, self.orientation,
+                        ))
         return hexes
 
     def get_map_pixel_bounds(self) -> QRectF:
@@ -331,6 +393,11 @@ class HexGridConfig:
             else:
                 letter = chr(64 + col // 26) + chr(65 + col % 26)
             return f"{letter}{row + offset}"
+        elif self.coord_format == "letter_rep":
+            # A..Z, then AA, BB, CC.. ZZ, then AAA, BBB, CCC..
+            group = col // 26
+            letter = chr(65 + (col % 26))
+            return f"{letter * (group + 1)}{row + offset}"
         else:  # "plain"
             return f"{col + offset},{row + offset}"
 
@@ -353,12 +420,21 @@ class HexGridConfig:
             "show_border": self.show_border,
             "border_color": self.border_color.name(),
             "coord_offset_y": self.coord_offset_y,
+            "coord_offset_x": self.coord_offset_x,
+            "coord_rotation": self.coord_rotation,
             "coord_font_scale": self.coord_font_scale,
             "coord_start_one": self.coord_start_one,
+            "coord_stroke_enabled": self.coord_stroke_enabled,
+            "coord_stroke_color": self.coord_stroke_color.name(),
+            "coord_stroke_width": self.coord_stroke_width,
             "border_margin": self.border_margin,
             "border_fill": self.border_fill,
             "border_fill_color": self.border_fill_color.name(),
+            "border_fill_mode": self.border_fill_mode,
+            "border_fill_texture_id": self.border_fill_texture_id,
+            "border_fill_texture_zoom": self.border_fill_texture_zoom,
             "half_hexes": self.half_hexes,
+            "staggered_edge": self.staggered_edge,
             "grid_style": self.grid_style,
             "center_dot_outline": self.center_dot_outline,
             "center_dot_outline_width": self.center_dot_outline_width,
@@ -407,12 +483,21 @@ class HexGridConfig:
             show_border=data.get("show_border", False),
             border_color=QColor(data.get("border_color", "#000000")),
             coord_offset_y=data.get("coord_offset_y", 0.0),
+            coord_offset_x=data.get("coord_offset_x", 0.0),
+            coord_rotation=int(data.get("coord_rotation", 0)),
             coord_font_scale=data.get("coord_font_scale", 18),
             coord_start_one=data.get("coord_start_one", False),
+            coord_stroke_enabled=bool(data.get("coord_stroke_enabled", False)),
+            coord_stroke_color=QColor(data.get("coord_stroke_color", "#ffffff")),
+            coord_stroke_width=float(data.get("coord_stroke_width", 2.0)),
             border_margin=data.get("border_margin", 2.0),
             border_fill=data.get("border_fill", False),
             border_fill_color=QColor(data.get("border_fill_color", "#ffffff")),
+            border_fill_mode=data.get("border_fill_mode", "color"),
+            border_fill_texture_id=data.get("border_fill_texture_id", ""),
+            border_fill_texture_zoom=data.get("border_fill_texture_zoom", 1.0),
             half_hexes=data.get("half_hexes", False),
+            staggered_edge=data.get("staggered_edge", False),
             grid_style=data.get("grid_style", "lines"),
             center_dot_outline=data.get("center_dot_outline", False),
             center_dot_outline_width=data.get("center_dot_outline_width", 1.0),

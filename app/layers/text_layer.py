@@ -58,7 +58,7 @@ class TextLayer(Layer):
         if not (self._gfx_effects_enabled and self.shadow_enabled):
             self._paint_content(painter, viewport_rect, layout)
             return
-        composite, screen_tl, device_scale = self._build_shadow_composite(
+        composite, screen_tl, device_scale, display_w, display_h = self._build_shadow_composite(
             painter, viewport_rect, layout, self._paint_content
         )
         if composite is None:
@@ -67,10 +67,10 @@ class TextLayer(Layer):
         painter.save()
         painter.resetTransform()
         if self.shadow_type == "outer":
-            self._paint_outer_shadow(painter, composite, screen_tl, device_scale)
-        painter.drawImage(screen_tl, composite)
+            self._paint_outer_shadow(painter, composite, screen_tl, device_scale, display_w, display_h)
+        self._blit_composite(painter, screen_tl, composite, display_w, display_h)
         if self.shadow_type == "inner":
-            self._paint_inner_shadow(painter, composite, screen_tl, device_scale)
+            self._paint_inner_shadow(painter, composite, screen_tl, device_scale, display_w, display_h)
         painter.restore()
 
     def _paint_content(self, painter: QPainter, viewport_rect: QRectF, layout: Layout) -> None:
@@ -86,7 +86,7 @@ class TextLayer(Layer):
         if not (self._gfx_effects_enabled and self.shadow_enabled):
             self._paint_content_filtered(painter, viewport_rect, layout, over_grid)
             return
-        composite, screen_tl, device_scale = self._build_shadow_composite(
+        composite, screen_tl, device_scale, display_w, display_h = self._build_shadow_composite(
             painter, viewport_rect, layout,
             lambda p, vr, l: self._paint_content_filtered(p, vr, l, over_grid),
         )
@@ -96,10 +96,10 @@ class TextLayer(Layer):
         painter.save()
         painter.resetTransform()
         if self.shadow_type == "outer":
-            self._paint_outer_shadow(painter, composite, screen_tl, device_scale)
-        painter.drawImage(screen_tl, composite)
+            self._paint_outer_shadow(painter, composite, screen_tl, device_scale, display_w, display_h)
+        self._blit_composite(painter, screen_tl, composite, display_w, display_h)
         if self.shadow_type == "inner":
-            self._paint_inner_shadow(painter, composite, screen_tl, device_scale)
+            self._paint_inner_shadow(painter, composite, screen_tl, device_scale, display_w, display_h)
         painter.restore()
 
     def _paint_content_filtered(

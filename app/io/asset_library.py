@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 
 from app.io.user_data import get_builtin_assets_dir, get_user_assets_dir
 
-_ASSET_EXTENSIONS = {".png", ".jpg", ".jpeg"}
+_ASSET_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 
 # In-memory catalog cache with version counter.
 # Version is incremented on every mutation (import, delete, rename, ...).

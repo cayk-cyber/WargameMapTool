@@ -29,14 +29,46 @@ class HexGridRenderer:
         layout: Layout,
         config: HexGridConfig,
     ) -> None:
-        """Draw border fill only. Call BEFORE layers so fills aren't covered."""
-        if config.show_border and config.border_fill:
-            bounds = config.get_map_pixel_bounds()
-            if bounds.isEmpty():
+        """Draw border fill only. Call BEFORE layers so fills aren't covered.
+
+        Supports two paint modes selected via ``config.border_fill_mode``:
+          * ``"color"`` (default) — solid fill with ``border_fill_color``.
+          * ``"texture"`` — tiled bitmap using ``border_fill_texture_id``
+            scaled by ``border_fill_texture_zoom``.  Falls back to the
+            colour mode if the texture id is empty or the image cannot
+            be resolved from the library.
+        """
+        if not (config.show_border and config.border_fill):
+            return
+        bounds = config.get_map_pixel_bounds()
+        if bounds.isEmpty():
+            return
+        margin = config.border_margin * MM_TO_PX
+        border_rect = bounds.adjusted(-margin, -margin, margin, margin)
+
+        mode = getattr(config, "border_fill_mode", "color")
+        tex_id = getattr(config, "border_fill_texture_id", "")
+        if mode == "texture" and tex_id:
+            from app.io.texture_cache import get_texture_image
+            tex_img = get_texture_image(tex_id)
+            if tex_img is not None and not tex_img.isNull():
+                from PySide6.QtGui import QBrush, QPixmap, QTransform
+                brush = QBrush(QPixmap.fromImage(tex_img))
+                zoom = max(0.01, float(
+                    getattr(config, "border_fill_texture_zoom", 1.0)
+                ))
+                if zoom != 1.0:
+                    xf = QTransform()
+                    xf.scale(zoom, zoom)
+                    brush.setTransform(xf)
+                painter.save()
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(brush)
+                painter.drawRect(border_rect)
+                painter.restore()
                 return
-            margin = config.border_margin * MM_TO_PX
-            border_rect = bounds.adjusted(-margin, -margin, margin, margin)
-            painter.fillRect(border_rect, config.border_fill_color)
+        # Fallback / colour mode
+        painter.fillRect(border_rect, config.border_fill_color)
 
     def paint(
         self,
@@ -46,6 +78,8 @@ class HexGridRenderer:
         config: HexGridConfig,
         dot_overrides: dict | None = None,
         coord_overrides: dict | None = None,
+        hidden_hexes: set | None = None,
+        hidden_coord_hexes: set | None = None,
     ) -> None:
         visible_hexes = self._get_visible_hexes(viewport_rect, layout, config)
 
@@ -59,9 +93,13 @@ class HexGridRenderer:
         if grid_op > 0.0:
             def _draw_grid(p: QPainter) -> None:
                 if config.grid_style == "crossings":
-                    self._draw_hex_crossings(p, visible_hexes, layout, config)
+                    self._draw_hex_crossings(
+                        p, visible_hexes, layout, config, hidden_hexes,
+                    )
                 else:
-                    self._draw_hex_outlines(p, visible_hexes, layout, config)
+                    self._draw_hex_outlines(
+                        p, visible_hexes, layout, config, hidden_hexes,
+                    )
 
             if grid_op < 1.0:
                 self._paint_buffered(painter, grid_op, _draw_grid)
@@ -80,25 +118,38 @@ class HexGridRenderer:
                 else:
                     _draw_mega(painter)
 
+        # Hide Hex marks suppress the dot + coord for individual hexes.
+        if hidden_hexes:
+            drawable_hexes = [h for h in visible_hexes if h not in hidden_hexes]
+        else:
+            drawable_hexes = visible_hexes
+
         # Center dots (one per hex center — no overlap, but buffer keeps
         # consistency if outline + fill dots would stack)
         if config.show_center_dots:
             dot_op = config.center_dot_opacity / 100.0
             if dot_op > 0.0:
                 def _draw_dots(p: QPainter) -> None:
-                    self._draw_center_dots(p, visible_hexes, layout, config, dot_overrides)
+                    self._draw_center_dots(p, drawable_hexes, layout, config, dot_overrides)
 
                 if dot_op < 1.0:
                     self._paint_buffered(painter, dot_op, _draw_dots)
                 else:
                     _draw_dots(painter)
 
-        # Coordinates
+        # Coordinates — additionally filter out hexes with "hide coord only"
+        # marks (these keep their dot visible but suppress just the label).
         if config.show_coordinates:
+            if hidden_coord_hexes:
+                coord_hexes = [
+                    h for h in drawable_hexes if h not in hidden_coord_hexes
+                ]
+            else:
+                coord_hexes = drawable_hexes
             coord_op = config.coord_opacity / 100.0
             if coord_op > 0.0:
                 def _draw_coords(p: QPainter) -> None:
-                    self._draw_coordinates(p, visible_hexes, layout, config, coord_overrides)
+                    self._draw_coordinates(p, coord_hexes, layout, config, coord_overrides)
 
                 if coord_op < 1.0:
                     self._paint_buffered(painter, coord_op, _draw_coords)
@@ -170,8 +221,8 @@ class HexGridRenderer:
         for r in range(min_r, max_r + 1):
             for q in range(min_q, max_q + 1):
                 h = Hex(q, r)
-                col, row = axial_to_offset(h, config.first_row_offset, config.orientation)
-                if 0 <= col < config.width and 0 <= row < config.height:
+                # Use config.is_valid_hex so staggered-edge extras are included.
+                if config.is_valid_hex(h):
                     visible.append(h)
 
         return visible
@@ -182,15 +233,41 @@ class HexGridRenderer:
         hexes: list[Hex],
         layout: Layout,
         config: HexGridConfig,
+        hidden_hexes: set | None = None,
     ) -> None:
         pen = QPen(config.edge_color, config.line_width)
         painter.setPen(pen)
         painter.setBrush(QColor(0, 0, 0, 0))
 
+        if not hidden_hexes:
+            # Fast path: no hidden hexes, draw each polygon whole.
+            for h in hexes:
+                corners = hex_corners(layout, h)
+                polygon = QPolygonF([QPointF(x, y) for x, y in corners])
+                painter.drawPolygon(polygon)
+            return
+
+        # Hide Hex: a hex grid edge is suppressed ONLY when BOTH adjacent
+        # hexes are hidden.  A shared edge between a hidden and a visible
+        # hex stays visible so the surviving hex keeps a complete outline
+        # (no gap in the grid at the border of the hidden area).
+        is_flat = layout.orientation.start_angle == 0.0
+        drawn: set[frozenset] = set()
         for h in hexes:
+            if h in hidden_hexes:
+                continue
             corners = hex_corners(layout, h)
-            polygon = QPolygonF([QPointF(x, y) for x, y in corners])
-            painter.drawPolygon(polygon)
+            for d in range(6):
+                nb = hex_neighbor(h, d)
+                # Deduplicate: each shared edge is drawn once.
+                edge_key = frozenset(((h.q, h.r), (nb.q, nb.r)))
+                if edge_key in drawn:
+                    continue
+                drawn.add(edge_key)
+                ci = (-d) % 6 if is_flat else (d - 1) % 6
+                ax, ay = corners[ci]
+                bx, by = corners[(ci + 1) % 6]
+                painter.drawLine(QPointF(ax, ay), QPointF(bx, by))
 
     def _draw_hex_crossings(
         self,
@@ -198,19 +275,29 @@ class HexGridRenderer:
         hexes: list[Hex],
         layout: Layout,
         config: HexGridConfig,
+        hidden_hexes: set | None = None,
     ) -> None:
-        """Draw only vertex marks where hexes meet (no full edge lines)."""
+        """Draw only vertex marks where hexes meet (no full edge lines).
+
+        With Hide-Hex: skip the hidden hex entirely (no stubs along its
+        edges).  But VISIBLE hexes still draw all their stubs — a shared
+        edge between a visible and a hidden hex keeps its crossing marks
+        on the visible side, so hiding does not punch a hole in the
+        surviving hex's grid overlay.
+        """
         pen = QPen(config.edge_color, config.line_width)
         painter.setPen(pen)
 
         frac = 0.25  # Draw 25% of each edge from the vertex
+        hidden = hidden_hexes or set()
 
         for h in hexes:
+            if h in hidden:
+                continue
             corners = hex_corners(layout, h)
             n = len(corners)
             for i in range(n):
                 cx, cy = corners[i]
-                # Stub toward next corner
                 nx, ny = corners[(i + 1) % n]
                 painter.drawLine(
                     QPointF(cx, cy),
@@ -265,41 +352,110 @@ class HexGridRenderer:
         config: HexGridConfig,
         coord_overrides: dict | None = None,
     ) -> None:
+        from PySide6.QtGui import QFontMetricsF, QPainterPath
         font = QFont("Arial", 8)
         font.setPixelSize(max(6, int(config.hex_size * config.coord_font_scale / 100.0)))
         painter.setFont(font)
         default_pen = QPen(config.edge_color)
         painter.setPen(default_pen)
 
+        x_offset = config.coord_offset_x * config.hex_size
         y_offset = config.coord_offset_y * config.hex_size
+        rotation = int(config.coord_rotation) % 360
+
+        # Stroke parameters (same for every label this pass).
+        stroke_enabled = bool(getattr(config, "coord_stroke_enabled", False))
+        stroke_color = getattr(config, "coord_stroke_color", QColor(255, 255, 255))
+        stroke_width = float(getattr(config, "coord_stroke_width", 2.0))
+        stroke_pen: QPen | None = None
+        if stroke_enabled and stroke_width > 0:
+            stroke_pen = QPen(stroke_color, stroke_width)
+            stroke_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            stroke_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        fm = QFontMetricsF(font)
+
+        def _draw_label_at_rect(rect: QRectF, text: str,
+                                fill_color: QColor, align) -> None:
+            """Draw the label, with an optional stroke around the glyph path.
+
+            Falls back to plain ``drawText`` when stroking is disabled so the
+            unchanged behaviour stays cheap (stroking via QPainterPath is
+            more expensive than drawText).
+            """
+            if not stroke_pen:
+                painter.drawText(rect, int(align), text)
+                return
+            # Compute the text baseline position from the rect + alignment
+            # so the path matches what drawText would have produced.
+            tw = fm.horizontalAdvance(text)
+            th = fm.ascent() + fm.descent()
+            x_align = align & Qt.AlignmentFlag.AlignHorizontal_Mask
+            y_align = align & Qt.AlignmentFlag.AlignVertical_Mask
+            if x_align == Qt.AlignmentFlag.AlignHCenter:
+                tx = rect.x() + (rect.width() - tw) * 0.5
+            elif x_align == Qt.AlignmentFlag.AlignRight:
+                tx = rect.right() - tw
+            else:
+                tx = rect.x()
+            if y_align == Qt.AlignmentFlag.AlignBottom:
+                baseline_y = rect.bottom() - fm.descent()
+            elif y_align == Qt.AlignmentFlag.AlignVCenter:
+                baseline_y = rect.y() + (rect.height() + th) * 0.5 - fm.descent()
+            else:  # AlignTop (default)
+                baseline_y = rect.y() + fm.ascent()
+            path = QPainterPath()
+            path.addText(float(tx), float(baseline_y), font, text)
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.strokePath(path, stroke_pen)
+            painter.fillPath(path, fill_color)
+            painter.restore()
 
         for h in hexes:
             # Per-hex coordinate color override
             if coord_overrides:
                 override = coord_overrides.get(h)
-                if override is not None:
-                    painter.setPen(QPen(override))
-                else:
-                    painter.setPen(default_pen)
+                fill_color = override if override is not None else config.edge_color
+            else:
+                fill_color = config.edge_color
+            painter.setPen(QPen(fill_color))
 
             cx, cy = hex_to_pixel(layout, h)
             col, row = axial_to_offset(h, config.first_row_offset, config.orientation)
             label = config.format_coordinate(col, row)
 
             if config.coord_position == "bottom":
-                text_y = cy + config.hex_size * 0.30 + y_offset
+                base_dy = config.hex_size * 0.30 + y_offset
                 alignment = Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom
             else:
-                text_y = cy - config.hex_size * 0.55 + y_offset
+                base_dy = -config.hex_size * 0.55 + y_offset
                 alignment = Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop
 
-            text_rect = QRectF(
-                cx - config.hex_size * 0.5,
-                text_y,
-                config.hex_size,
-                config.hex_size * 0.3,
-            )
-            painter.drawText(text_rect, int(alignment), label)
+            base_dx = x_offset
+            # Rotate the label around the hex center.  All offsets are kept
+            # consistent: offset_x stays "right" and offset_y stays "down" from
+            # the user's point of view regardless of rotation (they shift the
+            # text in the rotated frame).
+            if rotation == 0:
+                text_rect = QRectF(
+                    cx - config.hex_size * 0.5 + base_dx,
+                    cy + base_dy,
+                    config.hex_size,
+                    config.hex_size * 0.3,
+                )
+                _draw_label_at_rect(text_rect, label, fill_color, alignment)
+            else:
+                painter.save()
+                painter.translate(cx, cy)
+                painter.rotate(rotation)
+                text_rect = QRectF(
+                    -config.hex_size * 0.5 + base_dx,
+                    base_dy,
+                    config.hex_size,
+                    config.hex_size * 0.3,
+                )
+                _draw_label_at_rect(text_rect, label, fill_color, alignment)
+                painter.restore()
 
     @staticmethod
     def _megahex_center_of(h: Hex, radius: int, offset_q: int, offset_r: int) -> tuple[int, int]:
@@ -402,12 +558,13 @@ class HexGridRenderer:
                 if center_h == center_nb:
                     continue
 
-                # Map direction to the correct shared edge corners.
-                # For flat-top:   corner 0 is at 0°  → ci = (-direction) % 6
-                # For pointy-top: corner 0 is at 30° → ci = (5 - direction) % 6
-                # (Different from hex_edge_vertices, which uses a self-consistent
-                # but geometry-shifted convention shared with nearest_hex_edge.)
-                ci = (-direction) % 6 if is_flat else (5 - direction) % 6
+                # Map direction to the correct shared edge corners.  Use the
+                # SAME mapping as hex_math.hex_edge_vertices so megahex
+                # boundary lines land on the exact edges all other layers
+                # paint along.
+                #   For flat-top:   ci = (-direction) % 6
+                #   For pointy-top: ci = (direction - 1) % 6
+                ci = (-direction) % 6 if is_flat else (direction - 1) % 6
                 p1 = corners_h[ci]
                 p2 = corners_h[(ci + 1) % 6]
 

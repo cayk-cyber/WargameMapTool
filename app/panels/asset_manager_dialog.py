@@ -115,6 +115,12 @@ class AssetManagerDialog(QDialog):
         self._search_edit.textChanged.connect(self._on_filter_changed)
         filter_layout.addWidget(self._search_edit, stretch=1)
 
+        # Live count of assets matching current filter.  Appears to the
+        # right of the Search field so it reads as "N results".
+        self._count_label = QLabel("")
+        self._count_label.setStyleSheet("color: #888; padding-left: 6px;")
+        filter_layout.addWidget(self._count_label)
+
         layout.addLayout(filter_layout)
 
         # --- Thumbnail grid (scrollable) ---
@@ -163,27 +169,47 @@ class AssetManagerDialog(QDialog):
         self._update_preview()
 
     def _refresh_filter_combos(self):
-        """Update game and category filter combos."""
+        """Update game and category filter combos.
+
+        Category entries are limited to those that actually have at
+        least one asset in the currently selected Game — so switching
+        Game=ASL never leaves obsolete categories like "Vehicles" in
+        the combo if ASL has no vehicle asset.  Game combo stays full
+        (so the user can always switch to a different game).
+        """
         self._game_combo.blockSignals(True)
-        current_game = self._game_combo.currentText()
+        current_game = self._game_combo.currentText() or "All"
         self._game_combo.clear()
         self._game_combo.addItem("All")
         for g in self._catalog.games():
             self._game_combo.addItem(g)
         idx = self._game_combo.findText(current_game)
-        if idx >= 0:
-            self._game_combo.setCurrentIndex(idx)
+        self._game_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self._game_combo.blockSignals(False)
+        # Category list is derived from the ACTIVE Game selection.
+        self._refresh_category_combo()
 
+    def _refresh_category_combo(self):
+        """Repopulate the Category combo with the categories that have
+        at least one asset in the currently-selected Game.  Preserves
+        the previous selection when still valid, otherwise falls back
+        to "All"."""
+        game = self._game_combo.currentText() or "All"
+        if game == "All":
+            cats = self._catalog.categories()
+        else:
+            cats = sorted({
+                a.category for a in self._catalog.assets
+                if a.game == game and a.category
+            })
         self._category_combo.blockSignals(True)
-        current_cat = self._category_combo.currentText()
+        current_cat = self._category_combo.currentText() or "All"
         self._category_combo.clear()
         self._category_combo.addItem("All")
-        for cat in self._catalog.categories():
+        for cat in cats:
             self._category_combo.addItem(cat)
         idx = self._category_combo.findText(current_cat)
-        if idx >= 0:
-            self._category_combo.setCurrentIndex(idx)
+        self._category_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self._category_combo.blockSignals(False)
 
     def _filtered_assets(self) -> list[LibraryAsset]:
@@ -219,6 +245,14 @@ class AssetManagerDialog(QDialog):
             self._grid_layout.addWidget(btn, row, col)
             self._asset_buttons[asset.id] = btn
 
+        # Live count of visible assets (reflects game + category + search).
+        total = len(self._catalog.assets)
+        n = len(filtered)
+        self._count_label.setText(
+            f"{n} asset{'s' if n != 1 else ''}"
+            + (f" of {total}" if n != total else "")
+        )
+
         # Update selection highlight
         self._update_selection_highlight()
 
@@ -243,23 +277,20 @@ class AssetManagerDialog(QDialog):
         return btn
 
     def _get_thumbnail(self, asset: LibraryAsset) -> QPixmap | None:
-        """Get or create a cached thumbnail for an asset."""
+        """Get or create a cached thumbnail for an asset.
+
+        Goes through the persistent disk thumb cache + fast QImageReader
+        scaled-decode path (same idiom as the texture browser) — opens
+        the Asset Manager near-instantly on subsequent launches instead
+        of re-decoding every source image at full resolution."""
         if asset.id in self._thumb_cache:
             return self._thumb_cache[asset.id]
-
         if not asset.exists():
             return None
-
-        image = QImage(asset.file_path())
-        if image.isNull():
+        from app.io.texture_thumb_cache import load_thumb
+        pixmap = load_thumb(asset.file_path(), _THUMB_SIZE)
+        if pixmap is None:
             return None
-
-        scaled = image.scaled(
-            _THUMB_SIZE, _THUMB_SIZE,
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        pixmap = QPixmap.fromImage(scaled)
         self._thumb_cache[asset.id] = pixmap
         return pixmap
 
@@ -317,6 +348,12 @@ class AssetManagerDialog(QDialog):
 
     def _on_filter_changed(self):
         """Rebuild grid when filter changes."""
+        # Game change → the available categories shrink to those with
+        # at least one asset in the new game.  Category / search change
+        # alone leaves the dropdown intact.
+        sender = self.sender()
+        if sender is self._game_combo:
+            self._refresh_category_combo()
         self._rebuild_grid()
 
     def _on_import(self):

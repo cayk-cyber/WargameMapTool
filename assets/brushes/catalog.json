@@ -13,6 +13,60 @@
       "category": "Basic"
     },
     {
+      "id": "grunge",
+      "filename": "grunge.png",
+      "display_name": "Grunge",
+      "category": "Textured"
+    },
+    {
+      "id": "grunge_thin",
+      "filename": "grunge_thin.png",
+      "display_name": "Grunge Thin",
+      "category": "Textured"
+    },
+    {
+      "id": "grunge_sparse",
+      "filename": "grunge_sparse.png",
+      "display_name": "Grunge Sparse",
+      "category": "Textured"
+    },
+    {
+      "id": "grunge_single",
+      "filename": "grunge_single.png",
+      "display_name": "Grunge Scratch",
+      "category": "Textured"
+    },
+    {
+      "id": "puddle",
+      "filename": "puddle.png",
+      "display_name": "Puddle",
+      "category": "Textured"
+    },
+    {
+      "id": "line_solo",
+      "filename": "line_solo.png",
+      "display_name": "Line Solo",
+      "category": "Line"
+    },
+    {
+      "id": "speckle_dots",
+      "filename": "speckle_dots.png",
+      "display_name": "Speckle Dots",
+      "category": "Speckle"
+    },
+    {
+      "id": "speckle_grain",
+      "filename": "speckle_grain.png",
+      "display_name": "Speckle Grain",
+      "category": "Speckle"
+    },
+    {
+      "id": "speckle_splatter",
+      "filename": "speckle_splatter.png",
+      "display_name": "Speckle Splatter",
+      "category": "Speckle"
+    },
+    {
       "id": "square",
       "filename": "square.png",
       "display_name": "Square",

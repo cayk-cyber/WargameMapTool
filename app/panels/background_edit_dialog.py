@@ -1140,7 +1140,9 @@ class BackgroundEditDialog(QDialog):
         from app.commands.background_commands import EditImageCommand
         cmd = EditImageCommand(self._layer, self._canvas.get_image(), "Edit Image")
         self._command_stack.execute(cmd)
-        self._layer.clip_to_grid = True
+        # NB: clip_to_grid / locked are NOT forced here — the source
+        # layer's existing state is preserved so Apply behaves as a pure
+        # image edit without side-effects on position/clip toggles.
         self.accept()
 
     def _on_apply_to_new_layer(self) -> None:

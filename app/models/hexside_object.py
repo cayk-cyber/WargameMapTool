@@ -35,6 +35,16 @@ class HexsideObject:
     # Visual properties
     color: str = "#000000"
     width: float = 3.0  # Line width in world pixels
+    # Line cap style for the main stroke endpoints: "round", "flat" or
+    # "square".
+    #   round  — classic rounded half-disc at each end
+    #   flat   — perpendicular, terminates exactly at the endpoint
+    #   square — perpendicular, extends by half the line width past the
+    #            endpoint (Qt SquareCap).  Visually like "flat" but with
+    #            a short stub at free ends — handy for a boxed look.
+    # Applied to BOTH the main line pen AND the outline pen so the
+    # stroke terminates cleanly on either style.
+    cap: str = "round"
     outline: bool = False
     outline_color: str = "#000000"
     outline_width: float = 1.0
@@ -84,6 +94,10 @@ class HexsideObject:
     opacity: float = 1.0          # main hexside line
     outline_opacity: float = 1.0  # outline only
 
+    # Soft-edge hardness (1.0 = classic hard edge, < 1.0 = feathered halo
+    # around the main line that fades to transparent).
+    hardness: float = 1.0
+
     # Falloff band (terrain blending gradient extending into one adjacent hex)
     falloff_side: str = ""        # "" = none, "a" = into hex_a, "b" = into hex_b
     falloff_width: float = 20.0   # how far band extends into hex (world pixels)
@@ -94,11 +108,40 @@ class HexsideObject:
     # Teeth decorators (small triangles along one side of the hexside)
     teeth_side: str = ""          # "" = none, "a" = toward hex_a, "b" = toward hex_b
     teeth_count: int = 4          # number of triangles (3-6)
-    teeth_size: float = 8.0       # triangle height in world pixels
+    teeth_size: float = 8.0       # triangle base width in world pixels
+    teeth_length: float = 0.0     # triangle tip extension perpendicular to
+                                  # edge (0 = auto, equilateral: size * √3/2)
     teeth_color: str = "#000000"  # fill color
     teeth_opacity: float = 1.0    # opacity (0.0-1.0)
 
+    # Gradient-Lines decorator (parallel/fanned short strokes along the edge).
+    # Shares the "gradient side" (hex_a vs. hex_b) with teeth; populated only
+    # when the Gradient Type selector is set to "Lines".
+    lines_enabled: bool = False
+    lines_color: str = "#4a3326"
+    lines_count: int = 10         # number of parallel lines along the edge
+    lines_length: float = 6.0     # length of each line in world units (mm)
+    lines_width: float = 1.0      # stroke thickness of each line (mm)
+    lines_curve: float = 0.0      # −1..+1 fan curvature (0 = all parallel)
+    lines_bend:  float = 0.0      # 0..1 inward shift of middle lines (fan-base
+                                  # bulge; outer lines barely move, middle most)
+    lines_opacity: float = 1.0    # opacity (0.0-1.0)
+
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
+
+    # ---- Caches (lazy, invalidated via id()+key check in layer) --------
+    # Falloff shape cache: result of _build_falloff_shape (an expensive
+    # per-frame op pre-cache: path sampling + corner fans +
+    # boolean intersection + QLinearGradient alloc).  Key includes
+    # every field that changes the output + the fill source color/tex
+    # + layout.size + inner hexside path identity.
+    _falloff_cache: object | None = field(default=None, repr=False, compare=False)
+    _falloff_cache_key: tuple | None = field(default=None, repr=False, compare=False)
+    # Outline ring cache (Pattern E) — outer.subtracted(inner) is the
+    # most expensive single op per hexside per frame.  Key includes
+    # width + outline_width + cap + path identity.
+    _outline_ring_cache: object | None = field(default=None, repr=False, compare=False)
+    _outline_ring_cache_key: tuple | None = field(default=None, repr=False, compare=False)
 
     def cp_t_positions(self) -> list[float]:
         """Return t-positions for control points, randomized by distance.
@@ -146,6 +189,10 @@ class HexsideObject:
             "color": self.color,
             "width": self.width,
         }
+        # Cap defaults to "round"; only serialise when non-default so
+        # existing .hexmap files stay byte-compatible.
+        if self.cap and self.cap != "round":
+            data["cap"] = self.cap
         if self.outline:
             data["outline"] = True
             data["outline_color"] = self.outline_color
@@ -196,6 +243,8 @@ class HexsideObject:
             data["opacity"] = self.opacity
         if self.outline_opacity != 1.0:
             data["outline_opacity"] = self.outline_opacity
+        if self.hardness != 1.0:
+            data["hardness"] = self.hardness
         if self.falloff_side:
             data["falloff_side"] = self.falloff_side
             data["falloff_width"] = self.falloff_width
@@ -208,8 +257,21 @@ class HexsideObject:
             data["teeth_count"] = self.teeth_count
             data["teeth_size"] = self.teeth_size
             data["teeth_color"] = self.teeth_color
+            if self.teeth_length != 0.0:
+                data["teeth_length"] = self.teeth_length
             if self.teeth_opacity != 1.0:
                 data["teeth_opacity"] = self.teeth_opacity
+        if self.lines_enabled:
+            data["lines_enabled"] = True
+            data["lines_color"] = self.lines_color
+            data["lines_count"] = self.lines_count
+            data["lines_length"] = self.lines_length
+            data["lines_width"] = self.lines_width
+            data["lines_curve"] = self.lines_curve
+            if self.lines_bend != 0.0:
+                data["lines_bend"] = self.lines_bend
+            if self.lines_opacity != 1.0:
+                data["lines_opacity"] = self.lines_opacity
         return data
 
     @classmethod
@@ -222,6 +284,7 @@ class HexsideObject:
             hex_b_r=data.get("hex_b_r", 0),
             color=data.get("color", "#000000"),
             width=data.get("width", 3.0),
+            cap=data.get("cap", "round"),
             outline=data.get("outline", False),
             outline_color=data.get("outline_color", "#000000"),
             outline_width=data.get("outline_width", 1.0),
@@ -248,6 +311,7 @@ class HexsideObject:
             texture_rotation=data.get("texture_rotation", 0.0),
             opacity=data.get("opacity", 1.0),
             outline_opacity=data.get("outline_opacity", 1.0),
+            hardness=data.get("hardness", 1.0),
             falloff_side=data.get("falloff_side", ""),
             falloff_width=data.get("falloff_width", 20.0),
             falloff_amount=data.get("falloff_amount", 1.0),
@@ -256,6 +320,15 @@ class HexsideObject:
             teeth_side=data.get("teeth_side", ""),
             teeth_count=data.get("teeth_count", 4),
             teeth_size=data.get("teeth_size", 8.0),
+            teeth_length=float(data.get("teeth_length", 0.0)),
             teeth_color=data.get("teeth_color", "#000000"),
             teeth_opacity=data.get("teeth_opacity", 1.0),
+            lines_enabled=bool(data.get("lines_enabled", False)),
+            lines_color=data.get("lines_color", "#4a3326"),
+            lines_count=int(data.get("lines_count", 10)),
+            lines_length=float(data.get("lines_length", 6.0)),
+            lines_width=float(data.get("lines_width", 1.0)),
+            lines_curve=float(data.get("lines_curve", 0.0)),
+            lines_bend=float(data.get("lines_bend", 0.0)),
+            lines_opacity=float(data.get("lines_opacity", 1.0)),
         )

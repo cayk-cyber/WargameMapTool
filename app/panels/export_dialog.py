@@ -33,10 +33,29 @@ class ExportSettings:
     show_coordinates: bool
     show_megahexes: bool = True
     single_layer_id: str | None = None  # None = all layers
+    # Include image layers extending beyond the map's hex bounds.  When True,
+    # the export canvas grows to fit the bounding box of all visible Image
+    # layers that are not clipped to the grid.
+    include_image_overhang: bool = False
+    # Max GB of RAM a single layer's Shadow / Bevel / Structure composite
+    # may allocate.  When the required composite exceeds this, the layer
+    # renders its effects at REDUCED resolution (bilinear upscaled back
+    # to display size — shadow is diffuse so the slight softening is
+    # imperceptible).  Default 2 GB is safe on any 8+ GB system.
+    max_effect_memory_gb: int = 2
+    # Render each layer into its own temporary PNG on disk, then
+    # composite all PNGs to the final output.  Peak RAM becomes
+    # independent of the number of layers (only ONE layer + the output
+    # in memory at a time) — lets users export huge maps with many
+    # layers on modest hardware.  Costs disk I/O.
+    disk_cached_rendering: bool = False
 
 
 # DPI presets available in the dropdown
 _DPI_PRESETS = [72, 96, 150, 300]
+# Effect-memory cap presets (GB).  Converted to pixel count via
+# `gb * 1024**3 // 4` (ARGB32 = 4 bytes per pixel).
+_EFFECT_MEMORY_PRESETS = [1, 2, 4, 8, 16]
 
 
 class ExportDialog(QDialog):
@@ -57,7 +76,7 @@ class ExportDialog(QDialog):
         """
         super().__init__(parent)
         self.setWindowTitle("Export Map")
-        self.setMinimumWidth(320)
+        self.setMinimumWidth(520)
         self._config = config
         self._project_name = project_name
         self._layers = layers or []
@@ -101,6 +120,16 @@ class ExportDialog(QDialog):
         self._megahexes_cb.setEnabled(config.megahex_enabled)
         content_layout.addWidget(self._megahexes_cb)
 
+        self._overhang_cb = QCheckBox("Include image extending beyond map")
+        self._overhang_cb.setChecked(False)
+        self._overhang_cb.setToolTip(
+            "When enabled, the exported image is enlarged to also include "
+            "parts of unclipped Image layers that extend outside the hex "
+            "grid boundary. Area outside the map is filled with the canvas "
+            "background color."
+        )
+        content_layout.addWidget(self._overhang_cb)
+
         layout.addWidget(self._content_group)
 
         # --- Layer Selection ---
@@ -137,12 +166,48 @@ class ExportDialog(QDialog):
         self._dpi_combo = QComboBox()
         for dpi in _DPI_PRESETS:
             self._dpi_combo.addItem(f"{dpi} DPI", dpi)
-        # Default to 150 DPI
-        self._dpi_combo.setCurrentIndex(_DPI_PRESETS.index(150))
+        # Default to 300 DPI
+        self._dpi_combo.setCurrentIndex(_DPI_PRESETS.index(300))
         res_layout.addRow("DPI:", self._dpi_combo)
 
         self._size_label = QLabel()
         res_layout.addRow("Estimated:", self._size_label)
+
+        # Max effect memory cap (GB per layer)
+        self._mem_cap_combo = QComboBox()
+        for gb in _EFFECT_MEMORY_PRESETS:
+            self._mem_cap_combo.addItem(f"{gb} GB", gb)
+        self._mem_cap_combo.setCurrentIndex(_EFFECT_MEMORY_PRESETS.index(2))
+        self._mem_cap_combo.setToolTip(
+            "Maximum RAM allowed per layer for Shadow / Bevel / Structure.\n"
+            "If a layer needs more, its effects render at REDUCED resolution\n"
+            "(slight shadow softening, acceptable since blur is diffuse).\n"
+            "Raise if you have lots of RAM and want pixel-perfect effects on huge maps."
+        )
+        res_layout.addRow("Max effect RAM / layer:", self._mem_cap_combo)
+
+        # Disk-cached rendering: render each layer into a temporary PNG
+        # on disk, then composite all PNGs.  Peak RAM becomes independent
+        # of the layer count — essential for 50+ layers on huge maps.
+        self._disk_cache_cb = QCheckBox("Disk-cached rendering (for huge exports)")
+        self._disk_cache_cb.setToolTip(
+            "Renders each layer into a temporary PNG in AppData/temp_export, then\n"
+            "composites them all to the final output.  Peak memory becomes\n"
+            "independent of the layer count — enables huge exports (e.g. 50+\n"
+            "layers at 300 DPI on a 250×150 cm map) on modest hardware.\n"
+            "Downside: extra disk I/O (slower by 20-60 s typically)."
+        )
+        res_layout.addRow(self._disk_cache_cb)
+
+        # Warning / notice label — live-updates based on DPI × bounds ×
+        # cap × disk-cache choice.
+        self._effects_warning = QLabel()
+        self._effects_warning.setWordWrap(True)
+        self._effects_warning.setStyleSheet(
+            "color: #d78a1a; font-weight: bold; padding: 4px;"
+        )
+        self._effects_warning.setVisible(False)
+        res_layout.addRow(self._effects_warning)
 
         layout.addWidget(self._res_group)
 
@@ -161,6 +226,8 @@ class ExportDialog(QDialog):
         self._svg_cb_fmt.toggled.connect(self._on_format_changed)
         self._hexmap_cb_fmt.toggled.connect(self._on_format_changed)
         self._dpi_combo.currentIndexChanged.connect(self._update_size_label)
+        self._mem_cap_combo.currentIndexChanged.connect(self._update_size_label)
+        self._disk_cache_cb.toggled.connect(self._update_size_label)
         self._all_layers_radio.toggled.connect(self._on_layer_selection_changed)
         self._single_layer_radio.toggled.connect(self._on_layer_selection_changed)
 
@@ -193,19 +260,68 @@ class ExportDialog(QDialog):
         self._layer_combo.setEnabled(self._single_layer_radio.isChecked())
 
     def _update_size_label(self):
-        """Update the estimated image size label."""
+        """Update the estimated image size + effect-memory label."""
         dpi = self._dpi_combo.currentData()
         scale = dpi / 96.0
 
         bounds = self._config.get_effective_bounds()
         if bounds.isEmpty():
             self._size_label.setText("(empty map)")
+            self._effects_warning.setVisible(False)
             return
 
         margin = 20  # export whitespace margin
         w = int(bounds.width() * scale) + margin * 2
         h = int(bounds.height() * scale) + margin * 2
-        self._size_label.setText(f"{w} x {h} px")
+
+        # Shadow / Bevel / Structure build a per-layer composite roughly
+        # 2× the output pixel count (effect margins).
+        composite_pixels = int(bounds.width() * scale) * int(bounds.height() * scale) * 2
+        composite_gb = composite_pixels * 4 / (1024 ** 3)
+        total_mb = w * h * 4 / (1024 * 1024)
+        self._size_label.setText(
+            f"{w} × {h} px  (~{total_mb:.0f} MB per image)"
+        )
+
+        cap_gb = self._mem_cap_combo.currentData() or 2
+        cap_pixels = cap_gb * (1024 ** 3) // 4
+        disk_mode = self._disk_cache_cb.isChecked()
+
+        # Decision tree for the warning/notice.
+        orange_style = "color: #d78a1a; font-weight: bold; padding: 4px;"
+        gray_style = "color: #777; font-style: italic; padding: 4px;"
+
+        if disk_mode:
+            # Disk-cached mode: effects always render — no warning needed.
+            self._effects_warning.setVisible(False)
+            return
+
+        if composite_pixels > cap_pixels:
+            # Cap will be exceeded → Option D downscale kicks in.
+            scale_factor = (cap_pixels / composite_pixels) ** 0.5
+            self._effects_warning.setText(
+                f"⚠  Per-layer effect composite would need ≈ {composite_gb:.1f} GB "
+                f"but cap is {cap_gb} GB.  Effects render at "
+                f"{scale_factor * 100:.0f}% resolution (slight shadow "
+                f"softening, imperceptible for diffuse shadows).  "
+                f"Raise 'Max effect RAM' or enable 'Disk-cached rendering' "
+                f"for full-resolution effects."
+            )
+            self._effects_warning.setStyleSheet(orange_style)
+            self._effects_warning.setVisible(True)
+        elif composite_pixels > cap_pixels // 2:
+            self._effects_warning.setText(
+                f"Note: effect composites ≈ {composite_gb:.1f} GB per layer "
+                f"(cap {cap_gb} GB).  Fits — but slow on low-RAM systems."
+            )
+            self._effects_warning.setStyleSheet(gray_style)
+            self._effects_warning.setVisible(True)
+        else:
+            self._effects_warning.setVisible(False)
+            # Restore the warning style for next time.
+            self._effects_warning.setStyleSheet(
+                "color: #d78a1a; font-weight: bold; padding: 4px;"
+            )
 
     def get_settings(self) -> ExportSettings:
         """Return the chosen export settings."""
@@ -237,6 +353,9 @@ class ExportDialog(QDialog):
             show_coordinates=self._coords_cb.isChecked(),
             show_megahexes=self._megahexes_cb.isChecked(),
             single_layer_id=single_layer_id,
+            include_image_overhang=self._overhang_cb.isChecked(),
+            max_effect_memory_gb=int(self._mem_cap_combo.currentData() or 2),
+            disk_cached_rendering=bool(self._disk_cache_cb.isChecked()),
         )
 
     def get_default_basename(self) -> str:

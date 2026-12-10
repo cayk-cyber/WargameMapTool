@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
+    QDoubleSpinBox,
     QFormLayout,
     QGridLayout,
     QGroupBox,
@@ -120,6 +121,16 @@ class TexturePickerDialog(QDialog):
         self._cat_combo.currentIndexChanged.connect(self._refresh_grid)
         filter_row.addWidget(QLabel("Category:"))
         filter_row.addWidget(self._cat_combo, 1)
+
+        self._scope_combo = QComboBox()
+        self._scope_combo.addItems(["All", "User Only"])
+        self._scope_combo.setToolTip(
+            "Show All textures (built-in + user + edited) or only the "
+            "User-imported + edited ones.  Default: All."
+        )
+        self._scope_combo.currentIndexChanged.connect(self._refresh_grid)
+        filter_row.addWidget(QLabel("Scope:"))
+        filter_row.addWidget(self._scope_combo, 1)
         root.addLayout(filter_row)
 
         # Scrollable thumbnail grid
@@ -143,7 +154,10 @@ class TexturePickerDialog(QDialog):
         root.addLayout(btn_row)
 
     def _get_filtered_textures(self) -> list[LibraryTexture]:
+        from app.io.texture_library import tex_scope_matches
         textures = list(self._catalog.textures)
+        scope = self._scope_combo.currentText() if hasattr(self, "_scope_combo") else "All"
+        textures = [t for t in textures if tex_scope_matches(t, scope)]
         game = self._game_combo.currentText()
         if game != "All Games":
             textures = [t for t in textures if t.game == game]
@@ -201,18 +215,8 @@ class TexturePickerDialog(QDialog):
     def _get_thumb(self, tex: LibraryTexture) -> QPixmap | None:
         if tex.id in self._thumb_cache:
             return self._thumb_cache[tex.id]
-        from PySide6.QtGui import QImage
-        path = tex.file_path()
-        img = QImage(path)
-        if img.isNull():
-            self._thumb_cache[tex.id] = None
-            return None
-        scaled = img.scaled(
-            _THUMB_SIZE, _THUMB_SIZE,
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        pm = QPixmap.fromImage(scaled)
+        from app.io.texture_thumb_cache import load_thumb
+        pm = load_thumb(tex.file_path(), _THUMB_SIZE)
         self._thumb_cache[tex.id] = pm
         return pm
 
@@ -237,10 +241,31 @@ class _MapPreviewWidget(QWidget):
         self.setMinimumHeight(200)
         self._result: MapGenerationResult | None = None
         self._grid_config: HexGridConfig | None = None
+        # Per-role texture image cache (texture_id -> QImage tiled brush source)
+        self._tex_img_cache: dict[str, "QImage"] = {}
+        # Per-role zoom factors forwarded from the dialog so the preview
+        # matches what Apply will produce.
+        self._tex_zooms: dict[str, float] = {}
 
-    def set_data(self, result: MapGenerationResult, grid_config: HexGridConfig) -> None:
+    def set_data(
+        self,
+        result: MapGenerationResult,
+        grid_config: HexGridConfig,
+        tex_zooms: dict[str, float] | None = None,
+        role_textures: dict[str, str] | None = None,
+    ) -> None:
         self._result = result
         self._grid_config = grid_config
+        self._tex_zooms = dict(tex_zooms) if tex_zooms else {}
+        # Rebuild texture-image cache (role -> QImage)
+        self._tex_img_cache.clear()
+        if role_textures:
+            from app.io.texture_cache import get_texture_image
+            for role, tex_id in role_textures.items():
+                if tex_id:
+                    img = get_texture_image(tex_id)
+                    if img is not None and not img.isNull():
+                        self._tex_img_cache[role] = img
         self.update()
 
     def clear(self) -> None:
@@ -292,13 +317,56 @@ class _MapPreviewWidget(QWidget):
         painter.scale(scale, scale)
         painter.translate(-bounds.x(), -bounds.y())
 
-        # Draw filled hexagons
+        # Figure out which hexes are textured — those are drawn with a
+        # tiled texture brush instead of the plain colour fill.
+        role_of_hex: dict = {}
+        if self._result.texture_fills:
+            for role, hex_list in self._result.texture_fills.items():
+                for h in hex_list:
+                    role_of_hex[h] = role
+
+        # Draw filled hexagons (color fills first; textured hexes skipped)
         for h, color in self._result.fills.items():
+            if h in role_of_hex:
+                continue
             corners = hex_corners(layout, h)
             poly = QPolygonF([QPointF(x, y) for x, y in corners])
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(color)
             painter.drawPolygon(poly)
+
+        # Draw textured hexagons on top (clipped per-hex)
+        if self._result.texture_fills:
+            from PySide6.QtGui import QBrush, QTransform
+            for role, hex_list in self._result.texture_fills.items():
+                tex_id = None
+                # role -> texture_id via generator settings is not stored in
+                # the result; walk the preview's cache that we built in
+                # set_data() instead.  Fallback: use the colour fill when
+                # the texture image failed to load.
+                tex_img = self._tex_img_cache.get(role)
+                if tex_img is None or tex_img.isNull():
+                    # Fallback: plain colour polygon
+                    for h in hex_list:
+                        corners = hex_corners(layout, h)
+                        poly = QPolygonF([QPointF(x, y) for x, y in corners])
+                        painter.setPen(Qt.PenStyle.NoPen)
+                        painter.setBrush(self._result.fills.get(h, QColor("#808080")))
+                        painter.drawPolygon(poly)
+                    continue
+                from PySide6.QtGui import QPixmap as _QPixmap
+                pm = _QPixmap.fromImage(tex_img)
+                zoom = self._tex_zooms.get(role, 1.0) or 1.0
+                brush = QBrush(pm)
+                xf = QTransform()
+                xf.scale(zoom, zoom)
+                brush.setTransform(xf)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(brush)
+                for h in hex_list:
+                    corners = hex_corners(layout, h)
+                    poly = QPolygonF([QPointF(x, y) for x, y in corners])
+                    painter.drawPolygon(poly)
 
         # Draw fill edges between different terrains
         if self._result.edge_borders:
@@ -352,11 +420,18 @@ class RandomMapDialog(QDialog):
         self._terrain_textures: dict[str, str | None] = {
             role: None for role in _DEFAULT_COLORS
         }
+        # Per-role texture zoom (role -> float, 1.0 = native size)
+        self._terrain_tex_zooms: dict[str, float] = {
+            role: 1.0 for role in _DEFAULT_COLORS
+        }
         # Shared thumbnail cache (persists across TexturePickerDialog openings)
         self._thumb_cache: dict[str, QPixmap] = {}
 
         self.setWindowTitle("Create Random Map")
-        self.setMinimumWidth(420)
+        # Two-column layout needs horizontal headroom: left column holds the
+        # static config groups, right column the seed + preview.
+        self.setMinimumWidth(820)
+        self.resize(1000, 680)
         self.setModal(False)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
 
@@ -369,6 +444,15 @@ class RandomMapDialog(QDialog):
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setSpacing(6)
+
+        # Two-column layout: static config on the left, seed + preview on
+        # the right.  Bottom button row (Apply / Close) spans both.
+        two_col = QHBoxLayout()
+        two_col.setSpacing(8)
+        left_col = QVBoxLayout()
+        left_col.setSpacing(6)
+        right_col = QVBoxLayout()
+        right_col.setSpacing(6)
 
         # -- Map Type --
         grp = QGroupBox("Map Type")
@@ -385,7 +469,7 @@ class RandomMapDialog(QDialog):
         form.addRow(self._coast_side_label, self._coast_side_combo)
         self._coast_side_label.setVisible(False)
         self._coast_side_combo.setVisible(False)
-        root.addWidget(grp)
+        left_col.addWidget(grp)
 
         # -- Terrain parameters --
         grp = QGroupBox("Terrain")
@@ -411,14 +495,28 @@ class RandomMapDialog(QDialog):
         )
         form.addRow("Forest on Hill:", self._make_slider_row(self._forest_hill_slider, self._forest_hill_label))
 
-        self._fill_edges_cb = QCheckBox("Fill Edges")
-        self._fill_edges_cb.setToolTip(
-            "Place hexside lines at terrain transitions, colored by the lower terrain"
+        # Transition style: Hexside Edges (bisheriges Verhalten) /
+        # Grunge Fills (neue per-role Grunge-Layer) / None.
+        self._transition_combo = QComboBox()
+        self._transition_combo.addItem("Hexside Edges", "hexside")
+        self._transition_combo.addItem("Grunge Fills",  "grunge")
+        self._transition_combo.addItem("None",          "none")
+        self._transition_combo.setCurrentIndex(0)
+        self._transition_combo.currentIndexChanged.connect(
+            lambda _: self._on_preview()
         )
-        self._fill_edges_cb.setChecked(True)
-        form.addRow("", self._fill_edges_cb)
+        self._transition_combo.setToolTip(
+            "How terrain transitions should be rendered:\n"
+            "• Hexside Edges: a Hexside layer with coloured edges between\n"
+            "  different terrains (classic behaviour).\n"
+            "• Grunge Fills: one Fill layer per non-ground role, drawn in\n"
+            "  Grunge mode so each terrain gets an organic inset boundary\n"
+            "  (hills use the Smooth preset, water/forest the Irregular one).\n"
+            "• None: no transition decoration."
+        )
+        form.addRow("Transitions:", self._transition_combo)
 
-        root.addWidget(grp)
+        left_col.addWidget(grp)
 
         # -- Terrain Fills --
         grp = QGroupBox("Terrain Fills")
@@ -444,6 +542,9 @@ class RandomMapDialog(QDialog):
             ("water", "Water:"),
             ("forest", "Forest:"),
         ]
+        # Per-role zoom spinboxes (one per terrain row)
+        self._role_tex_zoom_spins: dict[str, QDoubleSpinBox] = {}
+
         for role, label in roles:
             combo = QComboBox()
             combo.setMinimumWidth(100)
@@ -455,14 +556,29 @@ class RandomMapDialog(QDialog):
                 lambda idx, r=role, c=combo: self._on_role_combo_changed(r, c)
             )
 
-            # Texture button
+            # Texture button (shows a 24×24 preview icon; "None" when empty)
             tex_btn = QPushButton("None")
-            tex_btn.setFixedWidth(80)
+            tex_btn.setFixedSize(60, 28)
+            tex_btn.setIconSize(QSize(22, 22))
             tex_btn.setToolTip("Click to select texture, right-click to clear")
             tex_btn.clicked.connect(lambda checked=False, r=role: self._pick_texture(r))
             tex_btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             tex_btn.customContextMenuRequested.connect(
                 lambda pos, r=role: self._clear_texture(r)
+            )
+
+            # Per-texture zoom (only used when a texture is set)
+            tex_zoom_spin = QDoubleSpinBox()
+            tex_zoom_spin.setRange(0.1, 5.0)
+            tex_zoom_spin.setSingleStep(0.1)
+            tex_zoom_spin.setDecimals(2)
+            tex_zoom_spin.setSuffix("×")
+            tex_zoom_spin.setValue(1.0)
+            tex_zoom_spin.setFixedWidth(70)
+            tex_zoom_spin.setToolTip("Texture zoom (only applies when a texture is set).")
+            tex_zoom_spin.setEnabled(False)
+            tex_zoom_spin.valueChanged.connect(
+                lambda v, r=role: self._on_tex_zoom_changed(r, v)
             )
 
             row = QWidget()
@@ -471,22 +587,16 @@ class RandomMapDialog(QDialog):
             hl.addWidget(combo, 1)
             hl.addWidget(btn)
             hl.addWidget(tex_btn)
+            hl.addWidget(tex_zoom_spin)
             form.addRow(label, row)
 
             self._role_combos[role] = combo
             self._role_btns[role] = btn
             self._role_tex_btns[role] = tex_btn
+            self._role_tex_zoom_spins[role] = tex_zoom_spin
 
-        # Texture zoom slider
-        self._tex_zoom_slider, self._tex_zoom_label = self._make_slider(10, 500, 100)
-        self._tex_zoom_label.setFixedWidth(38)
-        self._tex_zoom_slider.valueChanged.connect(
-            lambda v: self._tex_zoom_label.setText(f"{v / 100:.1f}x")
-        )
-        self._tex_zoom_label.setText("1.0x")
-        form.addRow("Tex Zoom:", self._make_slider_row(self._tex_zoom_slider, self._tex_zoom_label))
-
-        root.addWidget(grp)
+        left_col.addWidget(grp)
+        left_col.addStretch(1)
 
         # -- Seed --
         grp = QGroupBox("Seed")
@@ -501,16 +611,40 @@ class RandomMapDialog(QDialog):
         )
         hl.addWidget(randomize_btn)
         self._seed_spin.valueChanged.connect(self._on_seed_changed)
-        root.addWidget(grp)
+        right_col.addWidget(grp)
 
         # -- Preview --
         grp = QGroupBox("Preview")
         vl = QVBoxLayout(grp)
         self._preview = _MapPreviewWidget()
         vl.addWidget(self._preview)
-        root.addWidget(grp)
+        # Reload button: regenerate the preview with the CURRENT seed so the
+        # user can re-roll fills / textures / sliders without changing the
+        # underlying layout.
+        preview_btn_row = QHBoxLayout()
+        preview_btn_row.addStretch()
+        self._reload_preview_btn = QPushButton("Reload Preview")
+        self._reload_preview_btn.setToolTip(
+            "Regenerate the preview with the current seed "
+            "(apply colour / texture / slider changes without rolling a new map)."
+        )
+        self._reload_preview_btn.clicked.connect(self._on_reload_preview)
+        preview_btn_row.addWidget(self._reload_preview_btn)
+        vl.addLayout(preview_btn_row)
+        right_col.addWidget(grp, 1)
 
-        # -- Bottom buttons --
+        # Wire the two columns into the dialog.  Left column holds static
+        # config (static widgets, no stretch); right column grows with the
+        # dialog so the preview gets the available space.
+        left_wrap = QWidget()
+        left_wrap.setLayout(left_col)
+        right_wrap = QWidget()
+        right_wrap.setLayout(right_col)
+        two_col.addWidget(left_wrap, 0)
+        two_col.addWidget(right_wrap, 1)
+        root.addLayout(two_col, 1)
+
+        # -- Bottom buttons (span both columns) --
         btn_row = QHBoxLayout()
         btn_row.addStretch()
         self._apply_btn = QPushButton("Apply")
@@ -568,7 +702,7 @@ class RandomMapDialog(QDialog):
         if dlg.exec() == QDialog.DialogCode.Accepted:
             if dlg.selected_texture is not None:
                 self._terrain_textures[role] = dlg.selected_texture.id
-                self._update_tex_btn(role, dlg.selected_texture.display_name)
+                self._update_tex_btn(role, dlg.selected_texture)
             else:
                 self._terrain_textures[role] = None
                 self._update_tex_btn(role, None)
@@ -577,18 +711,36 @@ class RandomMapDialog(QDialog):
         self._terrain_textures[role] = None
         self._update_tex_btn(role, None)
 
-    def _update_tex_btn(self, role: str, display_name: str | None) -> None:
+    def _update_tex_btn(self, role: str, tex: 'LibraryTexture | None') -> None:
+        """Update the texture button: show a thumbnail icon when a texture is
+        set, otherwise the text 'None'.  Also enables/disables the per-role
+        zoom spinbox."""
+        from PySide6.QtGui import QIcon
         btn = self._role_tex_btns[role]
-        if display_name:
-            # Truncate long names
-            shown = display_name if len(display_name) <= 10 else display_name[:9] + "\u2026"
-            btn.setText(shown)
-            btn.setStyleSheet("border: 1px solid #4488ff; color: #4488ff;")
-            btn.setToolTip(f"Texture: {display_name}\nRight-click to clear")
+        zoom_spin = self._role_tex_zoom_spins.get(role)
+        if tex is not None:
+            from app.io.texture_thumb_cache import load_thumb
+            pm = load_thumb(tex.file_path(), 22)
+            if pm is not None:
+                btn.setIcon(QIcon(pm))
+            btn.setText("")
+            btn.setStyleSheet("border: 1px solid #4488ff;")
+            btn.setToolTip(
+                f"Texture: {tex.display_name}\nRight-click to clear"
+            )
+            if zoom_spin is not None:
+                zoom_spin.setEnabled(True)
         else:
+            btn.setIcon(QIcon())
             btn.setText("None")
             btn.setStyleSheet("")
             btn.setToolTip("Click to select texture, right-click to clear")
+            if zoom_spin is not None:
+                zoom_spin.setEnabled(False)
+
+    def _on_tex_zoom_changed(self, role: str, value: float) -> None:
+        """Store the per-role texture zoom (used by preview + apply)."""
+        self._terrain_tex_zooms[role] = float(value)
 
     # ----- Palette handling -------------------------------------------------
 
@@ -667,6 +819,10 @@ class RandomMapDialog(QDialog):
             if tex_id is not None:
                 role_textures[role] = tex_id
 
+        # Only generate hexside edge-borders when the transition style is
+        # explicitly "hexside".  Grunge-mode handles transitions on its own
+        # via per-role Grunge FillLayers (built in _on_apply).
+        transition_style = self._transition_combo.currentData() or "hexside"
         return GeneratorSettings(
             map_type=self._type_combo.currentText().lower(),
             coast_side=self._coast_side_combo.currentText().lower(),
@@ -675,19 +831,36 @@ class RandomMapDialog(QDialog):
             forest_pct=self._forest_slider.value() / 100.0,
             forest_on_hill_pct=self._forest_hill_slider.value() / 100.0,
             river_count=0,
-            fill_edges=self._fill_edges_cb.isChecked(),
+            fill_edges=(transition_style == "hexside"),
             colors=colors,
             seed=self._seed_spin.value(),
             grid_config=self._project.grid_config,
             max_hill_level=self._max_hill_combo.currentIndex() + 1,
             role_textures=role_textures if role_textures else None,
-            texture_zoom=self._tex_zoom_slider.value() / 100.0,
+            texture_zoom=1.0,  # per-role zoom is applied in _on_apply instead
         )
 
     def _on_preview(self) -> None:
         settings = self._build_settings()
         self._result = generate_map(settings)
-        self._preview.set_data(self._result, self._project.grid_config)
+        # Forward per-role texture mapping + zoom to the preview widget so
+        # textured hexes render with the real tile instead of just colour.
+        role_textures = {
+            r: t for r, t in self._terrain_textures.items() if t
+        }
+        self._preview.set_data(
+            self._result, self._project.grid_config,
+            tex_zooms=dict(self._terrain_tex_zooms),
+            role_textures=role_textures,
+        )
+
+    def _on_reload_preview(self) -> None:
+        """Regenerate the preview with the CURRENT seed (no new random seed).
+
+        Used after the user changes colours, textures, or terrain sliders
+        and wants to see the effect on the already-rolled layout.
+        """
+        self._on_preview()
 
     def _on_apply(self) -> None:
         # Generate if not previewed yet
@@ -713,16 +886,48 @@ class RandomMapDialog(QDialog):
             "hill3": "Hill 3", "water": "Water", "forest": "Forest",
         }
 
-        # Build separate texture layers per role
+        transition_style = self._transition_combo.currentData() or "hexside"
+
+        # When Grunge-Fills transition style is active, the per-role
+        # Grunge FillLayers already carry the role's texture (see
+        # _build_grunge_layers → paint_mode='texture', texture_id=...).
+        # Creating a second Hex-mode texture Fill layer for the same
+        # role would stack identical textures below the grunge contour
+        # AND punch holes in the base Ground layer at those hexes.
+        # Skip texture_layers entirely for roles that will land in
+        # grunge_layers (i.e. every non-ground role) when grunge mode
+        # is active.
+        grunge_roles: set[str] = set()
+        if transition_style == "grunge":
+            # Roles handled by _build_grunge_layers are every non-ground
+            # role present in the terrain.  Mirror its selection here so
+            # we don't accidentally allow a texture layer for a role the
+            # grunge pass will also cover.
+            grunge_roles = {
+                role for role in (self._result.texture_fills or {}).keys()
+                if role != "ground"
+            }
+            # Also include roles that have NO texture but do get a grunge
+            # layer (e.g. a colour-only Water with Grunge transition).
+            if self._result.terrain_by_hex:
+                grunge_roles.update(
+                    r for r in self._result.terrain_by_hex.values()
+                    if r != "ground"
+                )
+
+        # Build separate texture layers per role (per-role zoom) — SKIP
+        # any role that will be delivered as a Grunge layer instead.
         texture_layers: list[tuple[str, dict[Hex, HexTexture]]] = []
         textured_hexes: set[Hex] = set()
         if self._result.texture_fills:
-            zoom = self._tex_zoom_slider.value() / 100.0
             for role, hex_list in self._result.texture_fills.items():
+                if role in grunge_roles:
+                    continue
                 tex_id = self._terrain_textures.get(role)
                 if tex_id is None:
                     continue
                 layer_name = role_labels.get(role, role.title())
+                zoom = float(self._terrain_tex_zooms.get(role, 1.0))
                 tex_fills = {
                     h: HexTexture(texture_id=tex_id, zoom=zoom)
                     for h in hex_list
@@ -730,11 +935,44 @@ class RandomMapDialog(QDialog):
                 texture_layers.append((layer_name, tex_fills))
                 textured_hexes.update(hex_list)
 
-        # Color fills: exclude hexes that go into texture layers
+        # Base "Ground" fill layer: must be COMPLETELY filled (no holes)
+        # regardless of which transition style is active.  Hexes that
+        # will be covered by a texture layer or a grunge layer still get
+        # the GROUND colour on the base layer so any transparency /
+        # soft-edge contour of the overlay reads against a consistent
+        # backdrop instead of an empty canvas.
+        ground_color = QColor(self._terrain_colors["ground"])
         new_fills = {
-            h: c for h, c in self._result.fills.items()
-            if h not in textured_hexes
+            h: (c if h not in textured_hexes else ground_color)
+            for h, c in self._result.fills.items()
         }
+
+        # Build per-role Grunge layers when "Grunge Fills" transition style
+        # was selected.  Each non-ground role becomes its own FillLayer with
+        # grunge entries on all of its hexes.
+        grunge_layers = None
+        if transition_style == "grunge":
+            grunge_layers = self._build_grunge_layers(role_labels)
+            # Repaint every grunge-covered hex with the GROUND colour so
+            # the grunge contour sits on a gap-free Ground backdrop (see
+            # the comment above — this preserves the invariant across
+            # grunge mode as well).
+            hexes_on_grunge: set[Hex] = set()
+            for _name, gfills in grunge_layers:
+                hexes_on_grunge.update(gfills.keys())
+            new_fills = {
+                h: (c if h not in hexes_on_grunge else ground_color)
+                for h, c in new_fills.items()
+            }
+
+        # Defensive: when Grunge-Fills mode is active, NEVER create a
+        # hexside Edges layer — even if the cached preview result still
+        # carries edge_borders from an earlier run.  The Grunge layers
+        # already encode terrain transitions via their contour.
+        edge_borders_to_use = (
+            [] if transition_style == "grunge"
+            else self._result.edge_borders
+        )
 
         # Create and execute the command
         cmd = RandomMapCommand(
@@ -743,9 +981,125 @@ class RandomMapDialog(QDialog):
             new_fills=new_fills,
             river_edges=[],
             river_preset=None,
-            edge_borders=self._result.edge_borders,
+            edge_borders=edge_borders_to_use,
             texture_layers=texture_layers if texture_layers else None,
-            texture_zoom=self._tex_zoom_slider.value() / 100.0,
+            texture_zoom=1.0,  # per-role zoom already applied via tex_fills above
+            grunge_layers=grunge_layers,
         )
         self._command_stack.execute(cmd)
         self.close()
+
+    # ----- Grunge transition style -----------------------------------------
+
+    def _build_grunge_layers(
+        self, role_labels: dict[str, str],
+    ) -> list[tuple[str, dict]]:
+        """Produce one (layer_name, {hex: GrungeFill}) tuple per non-ground
+        role that has at least one hex assigned.
+
+        Preset mapping per user spec:
+          * Hill 1 / Hill 2 / Hill 3 → Smooth preset
+          * Water / Forest           → Irregular preset
+
+        Hill hierarchy: a hex at Hill 3 is also included in the Hill 2 and
+        Hill 1 layers; a hex at Hill 2 is also included in Hill 1.  This way
+        each higher-level hill reads as "built on top of" the lower level,
+        matching the user's mental model of nested contour rings.
+        """
+        from app.layers.fill_layer import GrungeFill as _GF
+        import hashlib as _hashlib
+
+        if self._result is None or self._result.terrain_by_hex is None:
+            return []
+
+        smooth = dict(distance=0.10, in_shift=1.10, out_shift=1.50,
+                      points=2, jitter=0.3)
+        irregular = dict(distance=0.15, in_shift=1.00, out_shift=1.00,
+                         points=9, jitter=0.8)
+        preset_for_role = {
+            "hill1": smooth, "hill2": smooth, "hill3": smooth,
+            "water": irregular, "forest": irregular,
+        }
+
+        # Role → set of hex coords for THIS layer.  Hill levels use a nested
+        # containment rule: each lower hill level also contains every hex of
+        # the higher levels, so hill1 ⊇ hill2 ⊇ hill3.  Non-hill roles are
+        # one layer = one role's hexes only.
+        #
+        # Forest-on-Hill hexes (originally hill, overlaid with forest) are
+        # painted as "forest on Hill 1":  they go into the Forest Grunge
+        # layer AND the Hill 1 Grunge layer, but NOT into Hill 2 / Hill 3.
+        # This matches the user's mental model of forest growing on a low
+        # hill, rather than a stacked hill-ring beneath the forest.
+        forest_on_hill = self._result.forest_on_hill_hexes or set()
+        by_role: dict[str, list[Hex]] = {}
+        hill_members: dict[str, set[Hex]] = {
+            "hill1": set(), "hill2": set(), "hill3": set(),
+        }
+        other_members: dict[str, list[Hex]] = {}
+        for h, role in self._result.terrain_by_hex.items():
+            if role == "ground":
+                continue
+            if role == "hill3":
+                hill_members["hill3"].add(h)
+                hill_members["hill2"].add(h)
+                hill_members["hill1"].add(h)
+            elif role == "hill2":
+                hill_members["hill2"].add(h)
+                hill_members["hill1"].add(h)
+            elif role == "hill1":
+                hill_members["hill1"].add(h)
+            elif role == "forest" and h in forest_on_hill:
+                # Forest-on-Hill: also add to Hill 1 (but not Hill 2/3)
+                other_members.setdefault("forest", []).append(h)
+                hill_members["hill1"].add(h)
+            else:
+                other_members.setdefault(role, []).append(h)
+        # Convert hill sets to lists (stable iteration order)
+        for role, hexes in hill_members.items():
+            if hexes:
+                by_role[role] = sorted(hexes, key=lambda h: (h.q, h.r))
+        # Other roles
+        for role, hexes in other_members.items():
+            by_role[role] = hexes
+
+        def _seed(h: Hex) -> int:
+            key = f"{h.q},{h.r}".encode()
+            return int(_hashlib.sha1(key).hexdigest()[:8], 16)
+
+        out: list[tuple[str, dict]] = []
+        for role, hex_list in by_role.items():
+            params = preset_for_role.get(role, smooth)
+            layer_name = f"{role_labels.get(role, role.title())} Grunge"
+            # Paint mode: texture when the user picked one, else colour
+            tex_id = self._terrain_textures.get(role)
+            paint_mode = "texture" if tex_id else "color"
+            color_hex = QColor(self._terrain_colors[role]).name()
+            tex_zoom = float(self._terrain_tex_zooms.get(role, 1.0))
+            gfills: dict[Hex, _GF] = {}
+            for h in hex_list:
+                if paint_mode == "texture":
+                    gfills[h] = _GF(
+                        paint_mode="texture",
+                        texture_id=tex_id or "",
+                        texture_zoom=tex_zoom,
+                        distance=params["distance"],
+                        in_shift=params["in_shift"],
+                        out_shift=params["out_shift"],
+                        points=params["points"],
+                        jitter=params["jitter"],
+                        seed=_seed(h),
+                    )
+                else:
+                    gfills[h] = _GF(
+                        paint_mode="color",
+                        color=color_hex,
+                        distance=params["distance"],
+                        in_shift=params["in_shift"],
+                        out_shift=params["out_shift"],
+                        points=params["points"],
+                        jitter=params["jitter"],
+                        seed=_seed(h),
+                    )
+            out.append((layer_name, gfills))
+        return out

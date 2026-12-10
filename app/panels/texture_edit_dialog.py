@@ -10,6 +10,7 @@ from PySide6.QtCore import QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QLinearGradient, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QDialog,
     QFormLayout,
     QGroupBox,
@@ -114,6 +115,10 @@ class HueSlider(QWidget):
     """
 
     valueChanged = Signal(int)
+    # Emitted on mouse-button release — mirrors QSlider.sliderReleased so
+    # callers can defer expensive work (preview re-render, texture rebuild
+    # …) until the user stops dragging.
+    sliderReleased = Signal()
 
     _LO = -180
     _HI = 180
@@ -196,6 +201,10 @@ class HueSlider(QWidget):
     def mouseMoveEvent(self, event) -> None:
         if event.buttons() & Qt.MouseButton.LeftButton:
             self._set_from_x(event.position().x())
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.sliderReleased.emit()
 
     def _set_from_x(self, x: float) -> None:
         tr = self._track_rect()
@@ -305,7 +314,17 @@ class TextureEditDialog(QDialog):
         mosaic_group = QGroupBox("Mosaic / Pixelize")
         mosaic_form = QFormLayout(mosaic_group)
 
+        self._mosaic_enabled_cb = QCheckBox("Enable Mosaic")
+        self._mosaic_enabled_cb.setChecked(False)
+        self._mosaic_enabled_cb.setToolTip(
+            "Toggle the mosaic / pixelize effect on and off"
+        )
+        self._mosaic_enabled_cb.toggled.connect(self._on_mosaic_toggled)
+        mosaic_form.addRow(self._mosaic_enabled_cb)
+
         self._pix_slider, pix_widget = self._make_slider(1, 32, 1)
+        self._pix_widget = pix_widget
+        self._pix_widget.setEnabled(False)
         mosaic_form.addRow("Block size:", pix_widget)
 
         ctrl_row.addWidget(mosaic_group, stretch=2)
@@ -403,11 +422,22 @@ class TextureEditDialog(QDialog):
     def _schedule_update(self):
         self._timer.start()
 
+    def _on_mosaic_toggled(self, checked: bool) -> None:
+        """Enable/disable the Block size slider and refresh the preview."""
+        self._pix_widget.setEnabled(checked)
+        self._schedule_update()
+
+    def _mosaic_value(self) -> int:
+        """Return the effective mosaic block size (1 means disabled)."""
+        if not self._mosaic_enabled_cb.isChecked():
+            return 1
+        return self._pix_slider.value()
+
     def _do_update_preview(self):
         hue    = self._hue_slider.value()
         sat    = self._sat_slider.value()
         bright = self._bright_slider.value()
-        pix    = self._pix_slider.value()
+        pix    = self._mosaic_value()
 
         result = _apply_adjustments(self._original_preview, hue, sat, bright, pix)
         pixmap = QPixmap.fromImage(result).scaled(
@@ -430,7 +460,7 @@ class TextureEditDialog(QDialog):
         hue    = self._hue_slider.value()
         sat    = self._sat_slider.value()
         bright = self._bright_slider.value()
-        pix    = self._pix_slider.value()
+        pix    = self._mosaic_value()
 
         tmp_path: str | None = None
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)

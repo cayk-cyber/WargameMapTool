@@ -109,9 +109,87 @@ class TextureCatalog:
         return sorted(games)
 
 
+# ---------------------------------------------------------------------------
+# Scope filter used by every texture picker UI
+# ---------------------------------------------------------------------------
+#
+# Every texture picker (fill / draw / path / freeform / hexside / sketch /
+# shape / random-map / new-map border-fill) now exposes a `Scope:` combo
+# next to the existing Game / Category / Search filters.  Options:
+#
+#   * "All"        — show built-in + user + edited textures (default)
+#   * "User Only"  — hide built-in textures (user-imported + edited only)
+#
+# Centralising the predicate here keeps every picker consistent — adding a
+# new "Edited Only" or similar scope later is a one-line change here plus a
+# combo-items extension on the picker side.
+
+TEX_SCOPE_ALL = "All"
+TEX_SCOPE_USER_ONLY = "User Only"
+TEX_SCOPES = (TEX_SCOPE_ALL, TEX_SCOPE_USER_ONLY)
+
+
+def tex_scope_matches(tex: "LibraryTexture", scope: str) -> bool:
+    """Return True iff ``tex`` satisfies the scope filter.  Unknown
+    scope strings are treated as ``TEX_SCOPE_ALL`` to stay forgiving on
+    older preset payloads or stale UI state."""
+    if scope == TEX_SCOPE_USER_ONLY:
+        return not bool(getattr(tex, "builtin", False))
+    return True
+
+
 def _catalog_path() -> str:
     """Return path to catalog.json."""
     return os.path.join(get_user_textures_dir(), "catalog.json")
+
+
+def _builtin_overrides_path() -> str:
+    """Return path to the overrides file for built-in texture metadata.
+
+    Built-in textures live in a read-only app directory, so their
+    display_name / category / game can't be written back to the shipped
+    catalog.  This per-user override file carries the user's edits and is
+    merged into the catalog on load.
+    """
+    return os.path.join(get_user_textures_dir(), "builtin_overrides.json")
+
+
+def _load_builtin_overrides() -> dict:
+    """Load the built-in override mapping ``{id: {display_name, category, game}}``.
+
+    Returns an empty dict when the file is missing or unreadable.
+    """
+    path = _builtin_overrides_path()
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {}
+
+
+def _save_builtin_overrides(overrides: dict) -> None:
+    """Persist the built-in override mapping to disk and invalidate cache."""
+    path = _builtin_overrides_path()
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(overrides, f, indent=2, ensure_ascii=False)
+    except OSError:
+        pass
+    _invalidate_cache()
+
+
+def _update_builtin_override(tex_id: str, **changes) -> None:
+    """Merge changes into the override entry for *tex_id*."""
+    overrides = _load_builtin_overrides()
+    entry = overrides.get(tex_id, {})
+    entry.update({k: v for k, v in changes.items() if v is not None})
+    overrides[tex_id] = entry
+    _save_builtin_overrides(overrides)
 
 
 def load_catalog() -> TextureCatalog:
@@ -153,6 +231,24 @@ def load_catalog() -> TextureCatalog:
                     t.filename = f"{rel_dir}/{t.filename}"
                 t.builtin = True
                 user_catalog.textures.append(t)
+
+    # Apply user-side overrides (display_name / category / game) for
+    # built-in textures.  The texture still points at the read-only file
+    # on disk; only its catalog-side metadata is rewritten.
+    overrides = _load_builtin_overrides()
+    if overrides:
+        for t in user_catalog.textures:
+            if not t.builtin:
+                continue
+            o = overrides.get(t.id)
+            if not o:
+                continue
+            if "display_name" in o and o["display_name"]:
+                t.display_name = o["display_name"]
+            if "category" in o and o["category"]:
+                t.category = o["category"]
+            if "game" in o:
+                t.game = o["game"]
 
     _cached_catalog = user_catalog
     return user_catalog
@@ -210,29 +306,45 @@ def import_texture(
 
 
 def rename_texture(texture_id: str, new_name: str) -> None:
-    """Rename a texture's display name."""
+    """Rename a texture's display name.
+
+    Built-in textures are retargeted via the per-user overrides file so
+    the original shipped catalog stays untouched.
+    """
     catalog = load_catalog()
     texture = catalog.find_by_id(texture_id)
-    if texture:
-        texture.display_name = new_name
+    if not texture:
+        return
+    texture.display_name = new_name
+    if texture.builtin:
+        _update_builtin_override(texture_id, display_name=new_name)
+    else:
         save_catalog(catalog)
 
 
 def set_texture_category(texture_id: str, category: str) -> None:
-    """Set a texture's category."""
+    """Set a texture's category.  Built-ins are routed through overrides."""
     catalog = load_catalog()
     texture = catalog.find_by_id(texture_id)
-    if texture:
-        texture.category = category
+    if not texture:
+        return
+    texture.category = category
+    if texture.builtin:
+        _update_builtin_override(texture_id, category=category)
+    else:
         save_catalog(catalog)
 
 
 def set_texture_game(texture_id: str, game: str) -> None:
-    """Set a texture's game."""
+    """Set a texture's game.  Built-ins are routed through overrides."""
     catalog = load_catalog()
     texture = catalog.find_by_id(texture_id)
-    if texture:
-        texture.game = game
+    if not texture:
+        return
+    texture.game = game
+    if texture.builtin:
+        _update_builtin_override(texture_id, game=game)
+    else:
         save_catalog(catalog)
 
 

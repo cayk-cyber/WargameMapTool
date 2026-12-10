@@ -61,6 +61,14 @@ class MapGenerationResult:
     edge_borders: list[tuple[Hex, Hex, QColor, str | None]]
     # Texture fills grouped by role: role -> list of hexes (only for textured roles)
     texture_fills: dict[str, list[Hex]] | None = None
+    # Role of every hex on the map — needed by the "Grunge" transition
+    # style, which groups hexes by role into per-role Grunge FillLayers.
+    terrain_by_hex: dict[Hex, str] | None = None
+    # Hexes that were converted from hill → forest by the Forest-on-Hill
+    # overlay.  Grunge transition rendering treats these as "forest on a
+    # Hill 1 base": they go into the Forest Grunge layer AND the Hill 1
+    # Grunge layer, but NOT into Hill 2 / Hill 3.
+    forest_on_hill_hexes: set[Hex] | None = None
 
 
 def generate_map(settings: GeneratorSettings) -> MapGenerationResult:
@@ -94,8 +102,11 @@ def generate_map(settings: GeneratorSettings) -> MapGenerationResult:
     _overlay_forest(terrain, forest_noise, all_hexes, settings)
 
     # Step 5b: Forest-on-hill overlay
+    forest_on_hill_hexes: set[Hex] = set()
     if settings.forest_on_hill_pct > 0:
-        _overlay_forest_on_hills(terrain, forest_noise, all_hexes, hex_set, settings)
+        forest_on_hill_hexes = _overlay_forest_on_hills(
+            terrain, forest_noise, all_hexes, hex_set, settings,
+        )
 
     # Step 6: Map roles to colors
     fills = _terrain_to_fills(terrain, all_hexes, settings.colors)
@@ -116,6 +127,8 @@ def generate_map(settings: GeneratorSettings) -> MapGenerationResult:
     return MapGenerationResult(
         fills=fills, river_edges=river_edges, edge_borders=edge_borders,
         texture_fills=texture_fills,
+        terrain_by_hex=dict(terrain),
+        forest_on_hill_hexes=forest_on_hill_hexes,
     )
 
 
@@ -304,15 +317,21 @@ def _overlay_forest_on_hills(
     hexes: list[Hex],
     hex_set: set[Hex],
     settings: GeneratorSettings,
-) -> None:
+) -> set[Hex]:
     """Overlay forest on hill hexes that are fully surrounded by hill/forest.
 
     Only converts hill hexes to forest if ALL 6 neighbors (that are on the map)
     are also hill or forest hexes — so forest patches stay entirely inside
     hill regions without touching ground or water.
+
+    Returns the set of hexes that were converted from hill to forest.  The
+    Grunge-transition renderer uses this to also add a Hill 1 grunge under
+    these hexes (the visual "forest growing on a hill" look), without
+    stacking Hill 2 / Hill 3 underneath.
     """
+    converted: set[Hex] = set()
     if settings.forest_on_hill_pct <= 0:
-        return
+        return converted
 
     hill_roles = {"hill1", "hill2", "hill3"}
     allowed_neighbor_roles = hill_roles | {"forest"}
@@ -335,13 +354,15 @@ def _overlay_forest_on_hills(
             candidates.append(h)
 
     if not candidates:
-        return
+        return converted
 
     # Use forest noise to pick which candidates become forest
     threshold = 1.0 - settings.forest_on_hill_pct
     for h in candidates:
         if forest_noise[h] > threshold:
             terrain[h] = "forest"
+            converted.add(h)
+    return converted
 
 
 def _terrain_to_fills(
